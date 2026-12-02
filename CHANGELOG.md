@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Default test suite: the slowest tests run on shorter inputs and waits, with no assertion or test removed; about 3 s faster (#82).
 
 ### Fixed
-- `test_e2e_voice_barge_in_stt_transcription` failed intermittently on CI ("Expected resumption cue prompt_envelope"). With `Settings.fast()` narration runs on through sentences while the test sends the speech, so the barge-in could land on a new sentence's first word, where the restart rewinds nothing and no resume cue is due. The test now holds its playback reports until the barge-in, which keeps narration inside the first clip. The server was right: a restart that rewinds nothing sends no cue.
+- `test_e2e_voice_barge_in_stt_transcription` failed intermittently on CI ("Expected resumption cue prompt_envelope"). With `Settings.fast()` narration runs on through sentences while the test sends the speech, so the barge-in could land on a new sentence's first word, where the restart rewinds nothing and no resume cue is due. The test now holds its playback reports until the barge-in, which keeps narration inside the first clip, and fails within 5 s when no barge-in comes instead of waiting forever (#139). The server was right: a restart that rewinds nothing sends no cue.
 
 ---
 

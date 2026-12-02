@@ -372,6 +372,8 @@ def test_e2e_voice_barge_in_stt_transcription(e2e_system) -> None:
 
             ws.send_bytes(loud_sine)
             ws.send_bytes(loud_sine)  # Speech onset detected here
+            # While `holding`, narration sends almost nothing, so a missing barge-in would block `ws.receive()` for good.
+            assert wait_until(lambda: manager.state == "LISTENING"), "no barge-in"
 
             # 2. Verify state changes: NARRATING -> LISTENING
             msg_barge = next_message("barge_in")
