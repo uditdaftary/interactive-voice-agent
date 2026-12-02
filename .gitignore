@@ -15,6 +15,9 @@ models/*.bin
 models/*.onnx
 models/*.pt
 models/*.safetensors
+# Built-in model: downloaded weights and the unpacked llama.cpp server
+models/llm/
+vendor/
 # Moonshine model folder (see the README's optional local voices section)
 models/stt/
 *.zip
