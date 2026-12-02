@@ -1,20 +1,33 @@
-"""Pinned downloads for the built-in model: manifest schema, verification and path helpers.
+"""Pinned downloads for the built-in model: manifest schema, verification, download, unpack.
 
-Everything runs offline. Download tests (below) talk to a stdlib HTTP server on 127.0.0.1.
+Everything runs offline. Download tests talk to a stdlib HTTP server on 127.0.0.1 in a thread.
 """
 
 import dataclasses
 import hashlib
+import io
 import os
 import re
+import threading
+import types
+import zipfile
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
+from voice_agent.builtin import __main__ as cli
+from voice_agent.builtin import fetch as fetch_module
 from voice_agent.builtin import manifest as manifest_module
+from voice_agent.builtin.fetch import FetchError, download, fetch, resolve_backend, unpack
 from voice_agent.builtin.manifest import (
     FileEntry,
+    LlamaCpp,
+    Manifest,
+    Model,
     load_manifest,
     model_path,
     server_dir,
@@ -23,6 +36,9 @@ from voice_agent.builtin.manifest import (
     unpacked_marker,
     verify_file,
 )
+
+EXE_NAME = "llama-server.exe" if os.name == "nt" else "llama-server"
+DATA = bytes(range(256)) * 40  # 10 240 bytes
 
 # ---------------------------------------------------------------- manifest
 
@@ -40,7 +56,8 @@ def test_shipped_manifest_schema() -> None:
         assert entry.size > 0, entry.name
         assert entry.name == Path(entry.name).name
     for model in manifest.models.values():
-        assert model.license and model.credit
+        assert model.license
+        assert model.credit
         assert set(model.server_args) == {"gpu", "cpu"}
         # the CPU build has no GPU to offload to
         assert "-ngl" not in model.server_args["cpu"]
@@ -48,10 +65,8 @@ def test_shipped_manifest_schema() -> None:
     assert re.fullmatch(r"b\d+", manifest.llama_cpp.build)
 
 
-def test_manifest_json_is_loaded_through_package_resources() -> None:
-    # The file must be reachable the way an installed wheel would read it, not by a source-tree path.
-    from importlib import resources
-
+def test_manifest_json_is_reachable_through_package_resources() -> None:
+    # The way an installed wheel reads it, not by a source-tree path.
     assert resources.files("voice_agent.builtin").joinpath("manifest.json").is_file()
 
 
@@ -71,10 +86,16 @@ def test_manifest_entry_validation_rejects_bad_entries(bad: dict[str, object]) -
         manifest_module._file_entry(bad)
 
 
+def test_file_entry_is_frozen() -> None:
+    entry = FileEntry(name="a", urls=("https://x/a",), size=1, sha256="0" * 64)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        entry.size = 2  # type: ignore[misc]
+
+
 # ------------------------------------------------------------------ verify
 
 
-def test_verify_file_accepts_the_matching_file_and_rejects_wrong_size_hash_or_missing(tmp_path: Path) -> None:
+def test_verify_file_accepts_the_match_and_rejects_wrong_size_hash_or_missing(tmp_path: Path) -> None:
     data = b"hello built-in model"
     path = tmp_path / "f.bin"
     path.write_bytes(data)
@@ -100,12 +121,11 @@ def test_verify_file_checks_the_size_before_hashing(tmp_path: Path, monkeypatch:
 
 
 def test_paths_are_relative_to_the_given_root(tmp_path: Path) -> None:
-    manifest = load_manifest()
-    build = manifest.llama_cpp.build
+    build = load_manifest().llama_cpp.build
     assert model_path("qwen3.5-4b", tmp_path) == tmp_path / "models" / "llm" / "Qwen3.5-4B-Q4_K_M.gguf"
     assert server_dir("cuda", tmp_path) == tmp_path / "vendor" / "llama.cpp" / build
     assert server_dir("cpu", tmp_path) == tmp_path / "vendor" / "llama.cpp" / f"{build}-cpu"
-    assert server_exe("cuda", tmp_path).name == ("llama-server.exe" if os.name == "nt" else "llama-server")
+    assert server_exe("cuda", tmp_path).name == EXE_NAME
 
 
 def test_default_root_is_the_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,21 +134,349 @@ def test_default_root_is_the_current_directory(tmp_path: Path, monkeypatch: pyte
 
 
 def test_server_ready_needs_every_marker_and_the_executable(tmp_path: Path) -> None:
-    manifest = load_manifest()
-    archives = manifest.llama_cpp.backends["cuda"]
+    archives = load_manifest().llama_cpp.backends["cuda"]
     directory = server_dir("cuda", tmp_path)
     directory.mkdir(parents=True)
     server_exe("cuda", tmp_path).write_bytes(b"")
     assert not server_ready("cuda", tmp_path)  # a lone executable is what a crash during unpacking leaves
     unpacked_marker(directory, archives[0]).write_text(archives[0].sha256)
     assert not server_ready("cuda", tmp_path)
-    unpacked_marker(directory, archives[1]).write_text("0" * 64)  # marker from some other zip
+    unpacked_marker(directory, archives[1]).write_text("0" * 64)  # a marker from some other zip
     assert not server_ready("cuda", tmp_path)
     unpacked_marker(directory, archives[1]).write_text(archives[1].sha256)
     assert server_ready("cuda", tmp_path)
 
 
-def test_file_entry_is_frozen() -> None:
-    entry = FileEntry(name="a", urls=("https://x/a",), size=1, sha256="0" * 64)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        entry.size = 2  # type: ignore[misc]
+# ---------------------------------------------------------------- download
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: "_Server"
+
+    def do_GET(self) -> None:
+        range_header = self.headers.get("Range")
+        self.server.requests.append((self.path, range_header))
+        body = self.server.files.get(self.path)
+        if body is None:
+            self.send_error(404)
+            return
+        if self.server.failures:
+            self.send_error(self.server.failures.pop(0))
+            return
+        start = 0
+        match = re.fullmatch(r"bytes=(\d+)-", range_header or "")
+        if match and self.server.honour_range:
+            start = int(match.group(1))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body) - start))
+        self.end_headers()
+        self.wfile.write(body[start:])
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.files: dict[str, bytes] = {}
+        self.requests: list[tuple[str, str | None]] = []
+        self.failures: list[int] = []  # statuses to answer with before serving the body
+        self.honour_range = True
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}{path}"
+
+
+@pytest.fixture
+def http_server() -> Iterator[_Server]:
+    server = _Server()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=2)
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetch_module, "_sleep", lambda _seconds: None)
+
+
+def _entry(name: str, data: bytes, *urls: str) -> FileEntry:
+    return FileEntry(name=name, urls=tuple(urls), size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def test_fresh_download_verifies_and_leaves_no_part_file(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA
+    entry = _entry("m.bin", DATA, http_server.url("/m.bin"))
+    download(entry, tmp_path / "out" / "m.bin")
+    assert verify_file(tmp_path / "out" / "m.bin", entry.size, entry.sha256)
+    assert not (tmp_path / "out" / "m.bin.part").exists()
+
+
+def test_download_resumes_a_part_file_with_a_range_request(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA
+    entry = _entry("m.bin", DATA, http_server.url("/m.bin"))
+    (tmp_path / "m.bin.part").write_bytes(DATA[:4000])
+    download(entry, tmp_path / "m.bin")
+    assert http_server.requests == [("/m.bin", "bytes=4000-")]
+    assert (tmp_path / "m.bin").read_bytes() == DATA
+
+
+def test_download_restarts_when_the_server_ignores_range(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA
+    http_server.honour_range = False
+    entry = _entry("m.bin", DATA, http_server.url("/m.bin"))
+    (tmp_path / "m.bin.part").write_bytes(DATA[:4000])
+    download(entry, tmp_path / "m.bin")
+    assert (tmp_path / "m.bin").read_bytes() == DATA  # not 4000 stale bytes followed by a whole new copy
+
+
+def test_bad_checksum_leaves_no_file_and_raises(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA
+    wrong = FileEntry(name="m.bin", urls=(http_server.url("/m.bin"),), size=len(DATA), sha256="0" * 64)
+    with pytest.raises(FetchError, match="checksum"):
+        download(wrong, tmp_path / "m.bin")
+    assert not (tmp_path / "m.bin").exists()
+    assert not (tmp_path / "m.bin.part").exists()
+
+
+def test_a_404_moves_on_to_the_next_url_without_retrying(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/mirror.bin"] = DATA
+    entry = _entry("m.bin", DATA, http_server.url("/gone.bin"), http_server.url("/mirror.bin"))
+    download(entry, tmp_path / "m.bin")
+    assert [path for path, _ in http_server.requests] == ["/gone.bin", "/mirror.bin"]
+    assert (tmp_path / "m.bin").read_bytes() == DATA
+
+
+def test_a_transient_server_error_is_retried(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA
+    http_server.failures = [503, 503]
+    download(_entry("m.bin", DATA, http_server.url("/m.bin")), tmp_path / "m.bin")
+    assert len(http_server.requests) == 3
+    assert (tmp_path / "m.bin").read_bytes() == DATA
+
+
+def test_download_gives_up_after_five_attempts(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA
+    http_server.failures = [503] * 10
+    with pytest.raises(FetchError, match="gave up after 5 attempts"):
+        download(_entry("m.bin", DATA, http_server.url("/m.bin")), tmp_path / "m.bin")
+    assert len(http_server.requests) == 5
+    assert not (tmp_path / "m.bin").exists()
+
+
+def test_a_server_that_sends_too_much_is_cut_off(http_server: _Server, tmp_path: Path) -> None:
+    http_server.files["/m.bin"] = DATA + b"extra"
+    with pytest.raises(FetchError, match="more bytes"):
+        download(_entry("m.bin", DATA, http_server.url("/m.bin")), tmp_path / "m.bin")
+    assert not (tmp_path / "m.bin").exists()
+
+
+def test_plain_http_to_a_remote_host_is_refused_without_connecting(tmp_path: Path) -> None:
+    with pytest.raises(FetchError, match="non-https"):
+        download(_entry("m.bin", DATA, "http://example.com/m.bin"), tmp_path / "m.bin")
+
+
+def test_progress_is_printed_every_five_percent(
+    http_server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    http_server.files["/m.bin"] = DATA
+    monkeypatch.setattr(fetch_module, "CHUNK_BYTES", 512)  # 20 chunks of the 10 240 bytes
+    download(_entry("m.bin", DATA, http_server.url("/m.bin")), tmp_path / "m.bin")
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines() if line.strip().startswith("m.bin:")]
+    assert lines == [f"m.bin: {percent}%" for percent in range(5, 101, 5)]
+
+
+# ------------------------------------------------------------------ unpack
+
+
+def _zip_bytes(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("name", ["../evil.txt", "/abs/evil.txt", "C:/evil.txt", "C:\\evil.txt", "a\\..\\..\\evil.txt"])
+def test_zip_slip_entries_are_rejected_before_anything_is_written(tmp_path: Path, name: str) -> None:
+    blob = _zip_bytes({"fine.txt": b"ok", name: b"bad"})
+    archive = _entry("s.zip", blob)
+    (tmp_path / "dl").mkdir()
+    (tmp_path / "dl" / "s.zip").write_bytes(blob)
+    dest = tmp_path / "vendor" / "server"
+    with pytest.raises(FetchError, match="unsafe path"):
+        unpack((archive,), tmp_path / "dl", dest)
+    assert not (dest / "fine.txt").exists()  # the safe entry ahead of the bad one was not extracted either
+    assert not list(tmp_path.rglob("evil.txt"))
+    assert not unpacked_marker(dest, archive).exists()
+
+
+def test_unpack_writes_a_marker_and_a_marked_folder_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blob = _zip_bytes({EXE_NAME: b"exe", "sub/lib.dll": b"dll"})
+    archive = _entry("s.zip", blob)
+    (tmp_path / "s.zip").write_bytes(blob)
+    dest = tmp_path / "server"
+    unpack((archive,), tmp_path, dest)
+    assert (dest / "sub" / "lib.dll").read_bytes() == b"dll"
+    assert unpacked_marker(dest, archive).read_text() == archive.sha256
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("opened the zip of an already unpacked folder")
+
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", boom)
+    unpack((archive,), tmp_path, dest)
+
+
+def test_a_folder_unpacked_by_hand_is_adopted_without_rewriting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blob = _zip_bytes({EXE_NAME: b"exe"})
+    archive = _entry("s.zip", blob)
+    (tmp_path / "s.zip").write_bytes(blob)
+    dest = tmp_path / "server"
+    dest.mkdir()
+    (dest / EXE_NAME).write_bytes(b"exe")  # same bytes, no marker: how a hand-unpacked folder looks
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("rewrote a folder that already matches the zip")
+
+    monkeypatch.setattr(zipfile.ZipFile, "extractall", boom)
+    unpack((archive,), tmp_path, dest)
+    assert unpacked_marker(dest, archive).exists()
+
+
+def test_a_half_unpacked_folder_is_rewritten_not_trusted(tmp_path: Path) -> None:
+    blob = _zip_bytes({EXE_NAME: b"complete exe", "lib.dll": b"dll"})
+    archive = _entry("s.zip", blob)
+    (tmp_path / "s.zip").write_bytes(blob)
+    dest = tmp_path / "server"
+    dest.mkdir()
+    (dest / EXE_NAME).write_bytes(b"complete")  # cut short, as after a crash; lib.dll never written
+    unpack((archive,), tmp_path, dest)
+    assert (dest / EXE_NAME).read_bytes() == b"complete exe"
+    assert (dest / "lib.dll").read_bytes() == b"dll"
+
+
+# ------------------------------------------------------------------- fetch
+
+
+def _tiny_manifest(server: _Server) -> Manifest:
+    blob = _zip_bytes({EXE_NAME: b"exe"})
+    server.files["/server.zip"] = blob
+    server.files["/model.gguf"] = DATA
+    archives = (_entry("server.zip", blob, server.url("/server.zip")),)
+    model = Model(
+        id="tiny",
+        file=_entry("tiny.gguf", DATA, server.url("/model.gguf")),
+        license="Apache-2.0",
+        credit="test",
+        server_args={"gpu": ("-ngl", "99"), "cpu": ()},
+    )
+    backends = {"cuda": archives, "cpu": archives}
+    return Manifest(llama_cpp=LlamaCpp(build="b1", backends=backends), models={"tiny": model})
+
+
+@pytest.fixture
+def supported_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetch_module, "_supported_platform", lambda: True)
+
+
+def test_fetch_downloads_then_reuses_verified_files(
+    http_server: _Server, tmp_path: Path, supported_platform: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = _tiny_manifest(http_server)
+    fetch("tiny", "cpu", root=tmp_path, manifest=manifest)
+    assert model_path("tiny", tmp_path, manifest).read_bytes() == DATA
+    assert server_ready("cpu", tmp_path, manifest)
+    assert len(http_server.requests) == 2
+    capsys.readouterr()
+
+    fetch("tiny", "cpu", root=tmp_path, manifest=manifest)
+    assert len(http_server.requests) == 2  # nothing was requested the second time
+    out = capsys.readouterr().out
+    assert "already present" in out
+    assert "downloading" not in out
+    assert "already unpacked" in out
+
+
+def test_fetch_rejects_an_unknown_model(supported_platform: None, tmp_path: Path) -> None:
+    with pytest.raises(FetchError, match="unknown model"):
+        fetch("nope", "cpu", root=tmp_path)
+
+
+def test_fetch_on_an_unsupported_system_points_at_external_servers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(fetch_module, "_supported_platform", lambda: False)
+    with pytest.raises(FetchError, match="external server"):
+        fetch("qwen3.5-4b", "cpu", root=tmp_path)
+
+
+# ----------------------------------------------------------- auto backend
+
+
+def test_auto_picks_cpu_when_nvidia_smi_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetch_module.shutil, "which", lambda _name: None)
+    assert resolve_backend("auto") == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        ("Driver Version: 621.40  CUDA Version: 13.5", "cuda"),
+        ("Driver Version: 700.00  CUDA Version: 13.10", "cuda"),  # 13.10 is newer than 13.5
+        ("Driver Version: 570.00  CUDA Version: 12.8", "cpu"),
+        ("Driver Version: 621.40  CUDA Version: 13.4", "cpu"),
+        ("no cuda line at all", "cpu"),
+    ],
+)
+def test_auto_reads_the_cuda_version_from_nvidia_smi(
+    monkeypatch: pytest.MonkeyPatch, report: str, expected: str
+) -> None:
+    monkeypatch.setattr(fetch_module.shutil, "which", lambda _name: "nvidia-smi")
+    monkeypatch.setattr(fetch_module.subprocess, "run", lambda *_a, **_k: types.SimpleNamespace(stdout=report))
+    assert resolve_backend("auto") == expected
+
+
+def test_auto_falls_back_to_cpu_when_nvidia_smi_fails_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise OSError("driver gone")
+
+    monkeypatch.setattr(fetch_module.shutil, "which", lambda _name: "nvidia-smi")
+    monkeypatch.setattr(fetch_module.subprocess, "run", broken)
+    assert resolve_backend("auto") == "cpu"
+
+
+def test_an_explicit_backend_is_never_second_guessed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetch_module.shutil, "which", lambda _name: None)
+    assert resolve_backend("cuda") == "cuda"
+
+
+# --------------------------------------------------------------------- CLI
+
+
+def test_cli_reports_a_fetch_error_on_stderr_with_exit_code_1(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def failing(model: str, backend: str) -> None:
+        raise FetchError("disk full")
+
+    monkeypatch.setattr(cli, "fetch", failing)
+    assert cli.main(["fetch", "--backend", "cpu"]) == 1
+    assert "error: disk full" in capsys.readouterr().err
+
+
+def test_cli_passes_the_default_model_and_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(cli, "fetch", lambda model, backend: calls.append((model, backend)))
+    assert cli.main(["fetch"]) == 0
+    assert calls == [("qwen3.5-4b", "auto")]
