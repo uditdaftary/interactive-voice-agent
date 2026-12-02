@@ -1,6 +1,6 @@
 ---
 name: Voice Agent HUD Dashboard
-description: A numbered catalog sheet on matte black, one white hairline plot per view, for live voice interaction, continuous narrative streaming, and sub-50ms barge-in orchestration.
+description: A numbered catalog sheet on matte black, one white hairline plot per view, for live voice interaction, continuous narrative streaming, and barge-in orchestration.
 colors:
   ground: "#0b0b0b"
   sleeve: "#121211"
@@ -102,10 +102,10 @@ Color is near-monochrome. Warm white ink (`#efede6`) carries structure and selec
   Real-time audio telemetry, atomic buffer drainage verification, and polar frequency chord mapping under dual-mode continuous narrative execution.
 - **VA 020: Continuous Narrative Stream & Cursor Tracker**  
   Sentence boundary chunking, word-level pointer highlight, and automated audio resumption pre-roll protocol.
-- **VA 030: Sub-50ms Barge-In Disruption Waveform**  
-  Voice activity detection with instant circular ring buffer purge (< 0.05ms) and contextual QA prompt assembly.
+- **VA 030: Barge-In Disruption Waveform**  
+  Voice activity detection with a circular ring buffer purge and contextual QA prompt assembly.
 - **VA 040: Resident Character Voice Roster**  
-  Offline zero-shot voice profile adapters, speech rate cadences, and resident timbre frequency models.
+  Per-character voice profiles (an Edge neural voice with pitch and rate offsets, or a cloned voice with the optional Pocket backend), and speech rate cadences.
 
 ---
 
