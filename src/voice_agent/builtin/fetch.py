@@ -80,7 +80,8 @@ def resolve_backend(requested: Literal["auto", "cuda", "cpu"]) -> Backend:
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("auto backend: nvidia-smi did not run (%s), using cpu", exc)
         return "cpu"
-    found = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", report)
+    # Older drivers print "CUDA Version: 13.5", newer ones "CUDA UMD Version: 13.5".
+    found = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", report)
     if found is None:
         log.info("auto backend: nvidia-smi reports no CUDA version, using cpu")
         return "cpu"
@@ -238,7 +239,7 @@ def _already_unpacked(archive: zipfile.ZipFile, dest: Path) -> bool:
             if target.stat().st_size != info.file_size or _crc32(target) != info.CRC:
                 return False
         except OSError as exc:
-            log.info("%s is not in place yet: %s", info.filename, exc)
+            log.debug("%s is not in place yet: %s", info.filename, exc)
             return False
     return True
 

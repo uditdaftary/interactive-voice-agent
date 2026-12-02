@@ -433,6 +433,7 @@ def test_auto_picks_cpu_when_nvidia_smi_is_missing(monkeypatch: pytest.MonkeyPat
     ("report", "expected"),
     [
         ("Driver Version: 621.40  CUDA Version: 13.5", "cuda"),
+        ("NVIDIA-SMI 621.47  KMD Version: 621.47  CUDA UMD Version: 13.5", "cuda"),  # newer nvidia-smi wording
         ("Driver Version: 700.00  CUDA Version: 13.10", "cuda"),  # 13.10 is newer than 13.5
         ("Driver Version: 570.00  CUDA Version: 12.8", "cpu"),
         ("Driver Version: 621.40  CUDA Version: 13.4", "cpu"),
