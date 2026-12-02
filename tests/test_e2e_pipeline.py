@@ -328,9 +328,16 @@ def test_e2e_voice_barge_in_stt_transcription(e2e_system) -> None:
             states_seen: list[str] = []  # every state_sync, in order, including those skipped over
 
             announced: list[dict] = []
+            # The test's browser is still playing the first clip when the speech starts. Narration moves to the next
+            # sentence only when a clip is reported played, and with `Settings.fast()` it would otherwise run on through
+            # sentences while the speech is sent, so the barge-in could land on a new sentence's first word, where the
+            # restart rewinds nothing and no resume cue is due.
+            holding = True
 
             def play(frame: dict) -> None:
-                """Report every clip played the moment it arrives, as a browser would."""
+                """Report every clip played the moment it arrives, as a browser would, except while `holding`."""
+                if holding:
+                    return
                 if frame.get("bytes") is not None and announced:
                     clip = announced.pop()
                     ws.send_json({"type": "playback_done", "segment_id": clip["segment_id"], "generation": clip["generation"]})
@@ -354,7 +361,8 @@ def test_e2e_voice_barge_in_stt_transcription(e2e_system) -> None:
             # Start narration, so the speech below interrupts it.
             ws.send_json({"type": "playback_control", "action": "resume"})
             next_message("state_sync", state="NARRATING")
-            # A resume cue is sent only when the restart rewinds, so interrupt past the sentence's first word.
+            # A resume cue is sent only when the restart rewinds, so interrupt past the sentence's first word (and,
+            # with `holding`, in the sentence that has it).
             while next_message("cursor_update")["word_offset"] < 1:
                 pass
 
@@ -364,11 +372,14 @@ def test_e2e_voice_barge_in_stt_transcription(e2e_system) -> None:
 
             ws.send_bytes(loud_sine)
             ws.send_bytes(loud_sine)  # Speech onset detected here
+            # While `holding`, narration sends almost nothing, so a missing barge-in would block `ws.receive()` for good.
+            assert wait_until(lambda: manager.state == "LISTENING"), "no barge-in"
 
             # 2. Verify state changes: NARRATING -> LISTENING
             msg_barge = next_message("barge_in")
             assert msg_barge["flushed_samples"] == 48000
             assert ring_buffer.size == 0
+            holding = False  # the clips of the old audio were dropped; the reply's and the resumed narration's are played
 
             next_message("state_sync", state="LISTENING")
 

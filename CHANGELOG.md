@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - S3.3b: the HUD shows only what the server reports. No offline simulation, one server URL, reconnect backoff from 1 s to 30 s, status chips for the model, voice, speech recognition and listening tab, a dismissable error line, the Web Speech preview only when the server allows it, no server data written as markup, and a config form with a no-model provider (N8 HUD side, N15, L16, L17; #111, part of #100). The reader now loads the server's document.
 - Default test suite: the slowest tests run on shorter inputs and waits, with no assertion or test removed; about 3 s faster (#82).
 
+### Fixed
+- `test_e2e_voice_barge_in_stt_transcription` failed intermittently on CI ("Expected resumption cue prompt_envelope"). With `Settings.fast()` narration runs on through sentences while the test sends the speech, so the barge-in could land on a new sentence's first word, where the restart rewinds nothing and no resume cue is due. The test now holds its playback reports until the barge-in, which keeps narration inside the first clip, and fails within 5 s when no barge-in comes instead of waiting forever (#139). The server was right: a restart that rewinds nothing sends no cue.
+
 ---
 
 ## [0.8.0] - 2026-11-11
