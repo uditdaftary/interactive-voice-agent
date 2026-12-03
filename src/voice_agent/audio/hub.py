@@ -175,6 +175,7 @@ class AudioHub:
         self._accepting: Optional[str] = "browser"
         self._host_serial = 0  # names each host stream, so a late block from a closed one is told apart
         self._switch_lock = asyncio.Lock()
+        self._closed = False
         self.vad = vad if vad is not None else VoiceActivityDetector.from_settings(settings)
         self._clock = clock
         self._queue: asyncio.Queue[Union[_Chunk, _Marker]] = asyncio.Queue(maxsize=queue_bound)
@@ -274,6 +275,8 @@ class AudioHub:
         if source not in MIC_SOURCES:
             raise ValueError(f"unknown microphone source {source!r}; use one of {', '.join(MIC_SOURCES)}")
         async with self._switch_lock:
+            if self._closed:
+                raise RuntimeError("the audio hub is closed")
             if source == self._source:
                 return source
             self._accepting = None
@@ -296,13 +299,16 @@ class AudioHub:
 
     async def close(self) -> None:
         """Stop the consumer and close the host stream. The wait is `asyncio.wait`, which a cancel of this call
-        itself still reaches."""
+        itself still reaches. A switch to the host that is still opening the stream finishes first (this takes the
+        same lock), so the stream it opens is the one closed here and none outlives the hub."""
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
             await asyncio.wait([task])
-        self._accepting = None
-        await asyncio.to_thread(self._host.close)
+        async with self._switch_lock:
+            self._closed = True
+            self._accepting = None
+            await asyncio.to_thread(self._host.close)
 
     @staticmethod
     def _consumer_done(task: "asyncio.Task[None]") -> None:

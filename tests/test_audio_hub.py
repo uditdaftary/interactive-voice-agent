@@ -796,3 +796,43 @@ def test_the_default_stream_is_looked_up_when_the_stream_is_opened(monkeypatch: 
     assert len(driver.streams) == 1 and driver.streams[0].started
     bridge.close()
     assert driver.streams[0].closed
+
+
+async def test_a_host_open_that_finishes_after_close_began_is_closed_too() -> None:
+    """Shutdown while a switch to the host is still inside the driver's open: the stream it opens must not outlive
+    the hub."""
+    gate, entered = threading.Event(), threading.Event()
+    streams: list[FakeInputStream] = []
+
+    def slow_open(**kwargs: Any) -> FakeInputStream:
+        entered.set()
+        assert gate.wait(5), "the test never let the open finish"
+        streams.append(FakeInputStream(**kwargs))
+        return streams[-1]
+
+    rig = host_rig(slow_open)  # type: ignore[arg-type]
+    switching = asyncio.create_task(rig.hub.set_source("host"))
+    await asyncio.to_thread(entered.wait, 5)
+
+    closing = asyncio.create_task(rig.hub.close())
+    await asyncio.sleep(0.05)
+    assert not closing.done()  # it waits for the open
+
+    gate.set()
+    await asyncio.wait([switching, closing], timeout=5)
+
+    assert switching.done() and closing.done()
+    assert streams[0].stopped and streams[0].closed
+    rig.manager.session.transition("PAUSED", "test over")
+
+
+async def test_a_closed_hub_refuses_a_switch_and_opens_nothing() -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    await rig.hub.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        await rig.hub.set_source("host")
+
+    assert driver.streams == []
+    rig.manager.session.transition("PAUSED", "test over")
