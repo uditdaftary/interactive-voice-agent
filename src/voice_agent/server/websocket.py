@@ -240,6 +240,7 @@ async def handle_client_text_message(
                 provider=msg.provider,
                 model=msg.model,
                 web_search_enabled=msg.web_search_enabled,
+                builtin_model=msg.builtin_model,
             )
         await manager.broadcast_state()
 

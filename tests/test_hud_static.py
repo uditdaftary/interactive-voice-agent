@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from voice_agent.builtin.manifest import load_manifest
+
 HUD_SOURCE = (Path(__file__).resolve().parent.parent / "ui" / "index.html").read_text(encoding="utf-8")
 
 # What the page must not contain.
@@ -29,8 +31,7 @@ REMOVED = [
     "ZERO-CLOUD",
     # The preview text went to the server whatever the server allowed.
     "fallback_query: existingVal",
-    # The built-in provider and its placeholders: with no model the app reads the closest passage instead.
-    "builtin",
+    # The placeholder endpoint the old made-up built-in provider sent. The real one sends no endpoint at all.
     "in-process",
     # Em and en dashes in copy.
     chr(0x2014),  # em dash
@@ -72,6 +73,34 @@ def test_hud_says_so_when_it_has_no_document() -> None:
 
 def test_hud_labels_the_online_speech_preview() -> None:
     assert "Preview (uses an online service)" in HUD_SOURCE
+
+
+# --- the built-in model ---------------------------------------------------------------------------------------------
+
+
+def test_hud_offers_the_builtin_provider_with_its_plain_label() -> None:
+    assert '<option value="builtin">Built-in (runs on this machine, no other server)</option>' in HUD_SOURCE
+
+
+def test_hud_offers_exactly_the_models_the_manifest_lists_with_what_each_costs() -> None:
+    options = re.findall(r'<option value="([^"]+)"[^>]*>([^<]+)</option>', HUD_SOURCE[HUD_SOURCE.index('id="cfg-builtin-model"') :])
+    shown = dict(options[: len(load_manifest().models)])
+
+    assert set(shown) == set(load_manifest().models)  # a model the page offers but the server rejects would fail on save
+    assert shown["qwen3.5-4b"] == "Qwen3.5 4B: fast, fits the GPU"
+    assert shown["gpt-oss-20b"] == "gpt-oss 20B: stronger, slower, needs about 13 GB RAM"
+
+
+def test_hud_chips_say_when_the_builtin_model_is_starting_or_not_downloaded() -> None:
+    assert "['loading', ['Starting the built-in model', 'warn']]" in HUD_SOURCE
+    assert "['missing', ['Built-in model not downloaded', 'bad']]" in HUD_SOURCE
+
+
+def test_hud_hides_the_endpoint_model_and_key_for_the_builtin_provider() -> None:
+    for group in ("cfg-endpoint-group", "cfg-model-group", "cfg-key-group", "cfg-builtin-group"):
+        assert f'id="{group}"' in HUD_SOURCE
+        assert f"'{group}'" in HUD_SOURCE  # named in the script that shows and hides them
+    assert 'id="cfg-builtin-group" hidden' in HUD_SOURCE  # hidden until the provider is chosen
 
 
 # --- no server data in markup -------------------------------------------------------------------------------------

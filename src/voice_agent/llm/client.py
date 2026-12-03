@@ -29,6 +29,15 @@ _DEFAULTS = Settings()  # one source of truth for the endpoint, model and key de
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+
+def _is_loopback(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
+
+
 # Sentinel used to shield periods in abbreviations, decimals, and ellipses
 _SENTINEL = "\uE000"
 
@@ -496,7 +505,11 @@ class LLMClient:
                 failure: tuple[LlmOutcome, str] | None = None
                 status_code = 0
                 try:
-                    async with httpx.AsyncClient(transport=self._transport, timeout=_TIMEOUT) as client:
+                    # A loopback server (the built-in one, a local Ollama) is reached directly: a proxy from the
+                    # environment or the Windows registry would see the questions and the key, and httpx has no
+                    # loopback bypass of its own.
+                    trust_env = not _is_loopback(self.base_url)
+                    async with httpx.AsyncClient(transport=self._transport, timeout=_TIMEOUT, trust_env=trust_env) as client:
                         async with client.stream("POST", self._chat_url(), json=payload, headers=headers) as response:
                             status_code = response.status_code
                             if response.is_success:

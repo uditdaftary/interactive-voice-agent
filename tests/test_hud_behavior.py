@@ -2,6 +2,7 @@
 page element, so they can be lifted out of the script and called with plain data; the tests skip without Node."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -31,11 +32,23 @@ def hud_function_source(name: str) -> str:
     raise AssertionError(f"function {name} is not closed")
 
 
-def call_hud_function(name: str, calls: list[list[Any]], helpers: tuple[str, ...] = ()) -> list[Any]:
+def hud_table_source(name: str) -> str:
+    """The text of `const NAME = new Map([ ... ]);` in the page."""
+    match = re.search(rf"const {name} = new Map\(\[.*?\n  \]\);", HUD_SOURCE, re.DOTALL)
+    assert match, f"{name} is not in the page"
+    return match.group(0)
+
+
+def call_hud_function(
+    name: str, calls: list[list[Any]], helpers: tuple[str, ...] = (), tables: tuple[str, ...] = ()
+) -> list[Any]:
     """Run the page's function once per argument list, in one Node process, and return the results. `helpers` are
-    other page functions it calls."""
+    other page functions it calls, `tables` the `Map` constants it reads."""
     script = (
-        "\n".join(hud_function_source(helper) for helper in helpers)
+        "const FALLBACK_VOICE_PREFIX = 'fallback:';\n"
+        + "\n".join(hud_table_source(table) for table in tables)
+        + "\n"
+        + "\n".join(hud_function_source(helper) for helper in helpers)
         + "\n"
         + hud_function_source(name)
         + "\nconst calls = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
@@ -72,6 +85,15 @@ CONFIG_CASES: dict[str, dict[str, Any]] = {
     },
     "provider switched, key typed": {"provider": "groq", "providerPicked": True, "apiKey": "sk-new"},
     "same provider picked again, key field blank": {"provider": "openai", "providerPicked": True},
+    "built-in picked": {
+        "provider": "builtin",
+        "providerPicked": True,
+        "builtinModel": "gpt-oss-20b",
+        "baseUrl": "typed-and-hidden",
+        "model": "typed-and-hidden",
+        "apiKey": "typed-and-hidden",
+    },
+    "built-in model changed, provider already built-in": {"provider": "builtin", "builtinModel": "qwen3.5-4b"},
 }
 
 
@@ -118,6 +140,19 @@ def test_no_model_sends_neither_endpoint_nor_model_nor_key(sent: dict[str, dict[
     assert sent["no model picked"] == {"web_search_enabled": True, "provider": "none"}
 
 
+def test_the_builtin_provider_sends_its_model_and_never_an_endpoint_model_or_key(sent: dict[str, dict[str, Any]]) -> None:
+    assert sent["built-in picked"] == {"web_search_enabled": True, "provider": "builtin", "builtin_model": "gpt-oss-20b"}
+    # Already built-in and only the model chosen: no provider is sent, so the server restarts the model, not the provider.
+    assert sent["built-in model changed, provider already built-in"] == {
+        "web_search_enabled": True,
+        "builtin_model": "qwen3.5-4b",
+    }
+
+
+def test_other_providers_send_no_builtin_model(sent: dict[str, dict[str, Any]]) -> None:
+    assert all("builtin_model" not in body for case, body in sent.items() if not case.startswith("built-in"))
+
+
 def test_a_blank_key_field_leaves_the_stored_key_alone_when_the_destination_is_the_same(
     sent: dict[str, dict[str, Any]],
 ) -> None:
@@ -153,6 +188,34 @@ def test_removing_the_stored_key_is_explicit(sent: dict[str, dict[str, Any]]) ->
     assert sent["removal asked for"]["api_key"] == ""
     # A key typed next to the request replaces the stored one, which also removes it.
     assert sent["removal asked for and a key typed"]["api_key"] == "sk-typed"
+
+
+# --- the status chips and the provider's name ----------------------------------------------------------------------
+
+
+def test_the_chips_name_the_builtin_models_two_states_and_say_nothing_for_an_unknown_status() -> None:
+    syncs = [
+        {"llm_status": "loading"},
+        {"llm_status": "missing"},
+        {"llm_status": "ok"},
+        {"llm_status": "a status from a newer server"},
+        {},
+    ]
+
+    loading, missing, ok, unknown, none = call_hud_function(
+        "statusChips", [[sync] for sync in syncs], tables=("MODEL_STATUS_CHIPS", "SPEECH_STATUS_CHIPS")
+    )
+
+    assert loading == [["Starting the built-in model", "warn"]]
+    assert missing == [["Built-in model not downloaded", "bad"]]
+    assert ok == [["Model ready", ""]]
+    assert unknown == none == []
+
+
+def test_the_builtin_provider_is_shown_by_a_plain_name() -> None:
+    names = call_hud_function("providerLabel", [[{"llm_provider": name}] for name in ("builtin", "none", "ollama")] + [[None]])
+
+    assert names == ["Built-in model", "No model", "ollama", "not reported"]
 
 
 # --- the question box ----------------------------------------------------------------------------------------------

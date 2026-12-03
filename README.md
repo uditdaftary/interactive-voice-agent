@@ -104,7 +104,33 @@ Questions that interrupt the narration go to a model served on this machine by [
 
 Without a reachable model the app reads the closest passage of the book aloud after "From the text:" (or says "My language model is offline. Check the model settings." when nothing matches), shows the cause in the HUD, and logs it (nothing listening, rejected key, server error, or an empty reply). The `none` provider is that same no-model mode on purpose, and makes no request. Greetings and the pause, resume and repeat commands are handled locally either way. Changes made through `/api/config` last until the server restarts.
 
-## Built-in model: credits
+## Built-in model
+
+The app can run its own pinned [llama.cpp](https://github.com/ggml-org/llama.cpp) server, so answers need no Ollama and no other program.
+
+```bash
+python -m voice_agent.builtin fetch     # once, from the repository root: the server and the model, checked against the manifest
+VOICE_AGENT_LLM_PROVIDER=builtin python ui/serve.py     # or pick "Built-in" in the model settings of the page
+```
+
+Choose `qwen3.5-4b` (fast, fits a 4 GB GPU) or `gpt-oss-20b` (stronger, slower, needs about 13 GB of RAM) with `VOICE_AGENT_BUILTIN_MODEL` or in the page.
+
+- **Starting.** The server starts in the background and never holds up the app or a settings save. The HUD shows "Starting the built-in model" until the server has loaded the model and answered a one-token request, then "Model ready". Until then, questions are answered from the closest passage, as with no model.
+- **Nothing is downloaded at start.** If the server or the model is not on disk (or a file does not match its pinned size and SHA-256), the HUD shows "Built-in model not downloaded" and nothing is run. Run the `fetch` command above.
+- **A crash** is restarted after 1, 2 and 4 seconds, at most three times in ten minutes; a restart that fails counts as one of the three. After that the status stays an error until the provider or model is chosen again.
+- **Stopping.** The server stops with the app, when another provider is chosen, and for a model change (which starts the new one). On Windows `terminate()` is a hard kill, so the server is ended at once; elsewhere it is asked to exit and killed after 5 seconds if it has not. If the app itself is killed without running its shutdown (the task manager, `kill -9`), the server keeps running: end `llama-server` by hand.
+- **Safety.** The server listens on `127.0.0.1` only, on a port the operating system picks when it binds (`--port 0`, read from the server's own log line), so no other program can be on that port first. A new random key is made for each start and passed in the environment (`LLAMA_API_KEY`), not on the command line, and the key is sent only after the server has said where it listens and while its process is running. Each start writes its own `logs/llama-server-<time>-<random>.log` when that folder exists (the newest three are kept), otherwise a temporary file that is deleted when the server stops. At the log level used it holds no question or answer text, and it never holds the key.
+
+Measured on the author's machine (Windows 11, RTX 3050 Laptop 4 GB, CUDA build b12760, files already on disk and in the system's file cache), 2026-12-03. One run of the app per model, started with `VOICE_AGENT_LLM_PROVIDER=builtin` and web search off. "App listening" is the time from starting the app process (`python -m uvicorn voice_agent.server.app:app`) until its first successful `GET /api/config`. "Ready" is the time from the same start until the status turned `ok`, read from the WebSocket. "First token" is the time from the question to the first model text in the answer. By `POST /api/ask` it was taken from three questions about the default excerpt (first token seen in the `prompt_envelope` messages), one value each. In the page it was taken after those three, on the same running app: two questions for Qwen (the first typed in the question box, the second set in the box and submitted with Enter) and one for gpt-oss (submitted by calling the function Enter calls); the first change of the answer box. Each page value is one question, so they are single samples.
+
+| Model | App listening | Ready | First token by `/api/ask` | First token in the page |
+| --- | --- | --- | --- | --- |
+| `qwen3.5-4b` | 2.8 s | 9.2 s | 0.97, 0.88, 1.12 s | 2.0 s, 1.7 s |
+| `gpt-oss-20b` | 3.9 s | 40.5 s | 10.5, 6.1, 5.9 s | 6.0 s |
+
+Part of "Ready" is the check of the model file against its pinned SHA-256 before every start (2.8 s for Qwen and 9.1 s for gpt-oss with the file cached; longer when the file is read from disk). Choosing gpt-oss in the page while Qwen ran took 40.9 s until the chip said "Model ready". The page numbers were taken in the desktop app's built-in browser, and include sending the question from the page. Cold disk reads and other loads will make all of these slower.
+
+### Credits
 
 `python -m voice_agent.builtin fetch` downloads a pinned [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` (MIT) and a model (Qwen3.5-4B or gpt-oss-20b, both Apache-2.0) from their publishers, checking each file against the size and SHA-256 in the manifest. Nothing is redistributed by this repository. Licenses, authors and sources are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -117,6 +143,7 @@ src/voice_agent/
   stt/            Whisper and Moonshine backends, speech judge, utterance accumulator
   tts/            Edge, pyttsx3 and Pocket backends, fallback chain
   llm/            Streaming model client, prompt builder, local intents, web search grounding
+  builtin/        Manifest, checked downloads and the supervised llama.cpp server
   document/       PDF, EPUB and text parsing, BM25 index
   cursor/         Sentence splitter and reading cursor
   orchestrator/   State machine, prompt assembly and sanitising
@@ -137,6 +164,10 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible chat endpoint (Ollama's default shown) |
 | `VOICE_AGENT_LLM_MODEL` | `voice-agent` | Model name sent to that endpoint |
 | `VOICE_AGENT_LLM_API_KEY` | `local` | Bearer token for hosted providers; kept out of logged settings. Use an `https://` URL: the app warns when a key would go over plain `http://` to another machine |
+| `VOICE_AGENT_LLM_PROVIDER` | `ollama` | Which model answers: `ollama`, `openai`, `groq`, `together`, `custom`, `none` (no model: the closest passage is read aloud) or `builtin` (the app runs its own llama.cpp server). Any other lowercase name of up to 32 letters, digits, `_` or `-` is kept as given |
+| `VOICE_AGENT_BUILTIN_MODEL` | `qwen3.5-4b` | With `builtin`: `qwen3.5-4b` or `gpt-oss-20b` |
+| `VOICE_AGENT_BUILTIN_BACKEND` | `auto` | With `builtin`: `auto`, `cuda` or `cpu`. `auto` takes `cuda` when `nvidia-smi` reports CUDA 13.5 or newer |
+| `VOICE_AGENT_BUILTIN_START_TIMEOUT_S` | `180` | With `builtin`: seconds to wait for the server to load the model and answer a first request |
 | `VOICE_AGENT_WEB_SEARCH` | `true` | Ground answers with DuckDuckGo results; `0`, `false` or `no` turns it off |
 | `VOICE_AGENT_STT_INITIAL_PROMPT` | empty | Names or terms that bias Whisper decoding |
 | `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`. If the primary fails, the chain tries `edge` then `pyttsx3`, skipping the primary. Pocket is never a fallback |

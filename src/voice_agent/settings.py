@@ -8,11 +8,20 @@ the narration loop without real sleeps.
 import dataclasses
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal, cast
 
+from voice_agent.builtin.manifest import DEFAULT_MODEL, load_manifest
 from voice_agent.stt.backends import STT_BACKEND_NAMES
 from voice_agent.tts.backends import TTS_BACKEND_NAMES
+
+# The shape of a provider name, for `/api/config`, the WebSocket and `VOICE_AGENT_LLM_PROVIDER` alike. `builtin` (the
+# supervised llama.cpp server) and `none` (no model) are provider names like any other.
+PROVIDER_NAME_PATTERN = r"^[a-z0-9_-]{1,32}$"
+BuiltinBackend = Literal["auto", "cuda", "cpu"]
+BUILTIN_BACKENDS: tuple[BuiltinBackend, ...] = ("auto", "cuda", "cpu")
 
 _FALSE_SPELLINGS = frozenset({"0", "false", "no"})
 _TRUE_SPELLINGS = frozenset({"1", "true", "yes", "on"})
@@ -66,6 +75,26 @@ class Settings:
     # The browser's Web Speech preview sends the microphone to the browser vendor's servers, so it is off unless chosen.
     # It is the only source of a `fallback_query`, which the server otherwise ignores.
     web_speech_preview: bool = False
+
+    # The model provider the app starts with: ollama, openai, groq, together, custom, none, builtin, or any other
+    # OpenAI-compatible provider name. `/api/config` can still change it while the app runs.
+    llm_provider: str = "ollama"
+
+    # The built-in model (provider `builtin`): which pinned model to run, on which llama.cpp build, and how many seconds
+    # the app waits for the server to load it and answer a first request before it reports an error.
+    builtin_model: str = DEFAULT_MODEL
+    builtin_backend: BuiltinBackend = "auto"
+    builtin_start_timeout_s: float = 180.0
+
+
+def _provider_name(raw: str | None, default: str) -> str:
+    """Lower case and stripped. A name `/api/config` would reject fails here, at load, not at the first request."""
+    if raw is None:
+        return default
+    name = raw.strip().lower()
+    if not re.fullmatch(PROVIDER_NAME_PATTERN, name):
+        raise ValueError(f"VOICE_AGENT_LLM_PROVIDER must be 1 to 32 letters, digits, underscores or hyphens; got {raw!r}")
+    return name
 
 
 def _one_of(env_name: str, raw: str | None, default: str, names: tuple[str, ...]) -> str:
@@ -121,4 +150,20 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source.get("VOICE_AGENT_BARGE_IN_LISTEN_S"), defaults.barge_in_listen_s, "VOICE_AGENT_BARGE_IN_LISTEN_S"
         ),
         web_speech_preview=_env_opt_in(source.get("VOICE_AGENT_WEB_SPEECH_PREVIEW"), defaults.web_speech_preview),
+        llm_provider=_provider_name(source.get("VOICE_AGENT_LLM_PROVIDER"), defaults.llm_provider),
+        builtin_model=_one_of(
+            "VOICE_AGENT_BUILTIN_MODEL",
+            source.get("VOICE_AGENT_BUILTIN_MODEL"),
+            defaults.builtin_model,
+            tuple(sorted(load_manifest().models)),
+        ),
+        builtin_backend=cast(
+            BuiltinBackend,  # _one_of only returns a name from BUILTIN_BACKENDS
+            _one_of("VOICE_AGENT_BUILTIN_BACKEND", source.get("VOICE_AGENT_BUILTIN_BACKEND"), defaults.builtin_backend, BUILTIN_BACKENDS),
+        ),
+        builtin_start_timeout_s=_positive_seconds(
+            source.get("VOICE_AGENT_BUILTIN_START_TIMEOUT_S"),
+            defaults.builtin_start_timeout_s,
+            "VOICE_AGENT_BUILTIN_START_TIMEOUT_S",
+        ),
     )

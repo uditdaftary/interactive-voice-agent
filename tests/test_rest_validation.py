@@ -46,6 +46,9 @@ def test_config_rejects_out_of_range_cadence_and_applies_nothing(rig: Rig) -> No
         {"base_url": ""},
         {"provider": "Open AI!"},
         {"provider": "x" * 33},
+        {"builtin_model": "not-a-listed-model"},
+        {"builtin_model": "../models/llm/other.gguf"},
+        {"builtin_model": ""},
         {"model": "m" * 129},
         {"api_key": "k" * 513},
         {"web_search_enabled": "sometimes"},
@@ -162,17 +165,6 @@ def test_config_alias_alone_is_enough(rig: Rig) -> None:
     assert resp.status_code == 200
     assert rig.llm.get_config()["base_url"] == "https://api.groq.com/openai/v1"
     assert rig.llm.get_config()["model"] == "m"
-
-
-def test_config_accepts_builtin_provider_sentinel(rig: Rig) -> None:
-    """The HUD's default 'builtin' provider sends the placeholder endpoint 'in-process'."""
-    resp = rig.client.post(
-        "/api/config",
-        json={"provider": "builtin", "base_url": "in-process", "model": "builtin-assistant"},
-    )
-
-    assert resp.status_code == 200
-    assert rig.llm.get_config()["base_url"] == "in-process"
 
 
 def test_playback_rejects_unknown_action(rig: Rig) -> None:

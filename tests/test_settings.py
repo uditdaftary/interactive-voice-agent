@@ -95,3 +95,61 @@ def test_the_web_speech_preview_is_off_unless_explicitly_enabled() -> None:
     # It sends audio off the machine, so anything that is not a clear yes (an empty value, a typo) leaves it off.
     for raw in ("", "0", "false", "maybe"):
         assert load_settings({"VOICE_AGENT_WEB_SPEECH_PREVIEW": raw}).web_speech_preview is False
+
+
+def test_the_provider_defaults_to_ollama_and_is_read_from_the_environment() -> None:
+    assert Settings().llm_provider == "ollama"
+    assert load_settings({}).llm_provider == "ollama"
+    for raw, expected in (("builtin", "builtin"), (" None ", "none"), ("Groq", "groq"), ("my-host_2", "my-host_2")):
+        assert load_settings({"VOICE_AGENT_LLM_PROVIDER": raw}).llm_provider == expected
+
+
+@pytest.mark.parametrize("raw", ["", "Open AI!", "x" * 33, "a/b"])
+def test_a_provider_name_that_the_config_endpoint_would_reject_fails_at_load(raw: str) -> None:
+    with pytest.raises(ValueError, match="VOICE_AGENT_LLM_PROVIDER"):
+        load_settings({"VOICE_AGENT_LLM_PROVIDER": raw})
+
+
+def test_builtin_settings_defaults_and_overrides() -> None:
+    settings = Settings()
+    assert (settings.builtin_model, settings.builtin_backend, settings.builtin_start_timeout_s) == ("qwen3.5-4b", "auto", 180.0)
+    loaded = load_settings(
+        {
+            "VOICE_AGENT_BUILTIN_MODEL": "GPT-OSS-20B",
+            "VOICE_AGENT_BUILTIN_BACKEND": " CPU ",
+            "VOICE_AGENT_BUILTIN_START_TIMEOUT_S": "45",
+        }
+    )
+    assert (loaded.builtin_model, loaded.builtin_backend, loaded.builtin_start_timeout_s) == ("gpt-oss-20b", "cpu", 45.0)
+
+
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [
+        ("VOICE_AGENT_BUILTIN_MODEL", "llama-70b"),
+        ("VOICE_AGENT_BUILTIN_BACKEND", "gpu"),
+        ("VOICE_AGENT_BUILTIN_START_TIMEOUT_S", "0"),
+        ("VOICE_AGENT_BUILTIN_START_TIMEOUT_S", "soon"),
+    ],
+)
+def test_builtin_settings_reject_nonsense_at_load(name: str, raw: str) -> None:
+    with pytest.raises(ValueError, match=name):
+        load_settings({name: raw})
+
+
+def test_the_new_settings_come_last_and_fast_leaves_them_alone() -> None:
+    names = [field.name for field in dataclasses.fields(Settings)]
+    assert names[-4:] == ["llm_provider", "builtin_model", "builtin_backend", "builtin_start_timeout_s"]
+    assert Settings.fast().builtin_start_timeout_s == 180.0  # waiting for a model to load is not pacing
+
+
+def test_the_engine_builds_its_client_with_the_configured_provider() -> None:
+    from fakes import FakeSearch, FakeTts
+    from voice_agent.server.connection_manager import ConnectionManager
+    from voice_agent.server.narration import NarrationEngine
+
+    engine = NarrationEngine(
+        ConnectionManager(), settings=dataclasses.replace(Settings.fast(), llm_provider="none"), tts=FakeTts(), search=FakeSearch()
+    )
+    assert engine.llm.provider == "none"
+    assert engine.statuses().llm_status == "none"

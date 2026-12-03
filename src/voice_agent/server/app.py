@@ -5,6 +5,7 @@ bi-directional streaming WebSocket endpoint at `ws://localhost:8000/ws`,
 and REST endpoints for document ingestion, LLM configuration, and Q&A interruption.
 """
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 import io
 import logging
@@ -19,6 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from fastapi.staticfiles import StaticFiles
 
+from voice_agent.builtin.server import BuiltinServer
 from voice_agent.document.parser import DOCUMENT_EXTENSIONS, DocumentParseError, DocumentParser
 from voice_agent.server.connection_manager import (
     ConnectionManager,
@@ -175,11 +177,18 @@ async def ensure_stt_engine(app: FastAPI) -> Any:
 async def lifespan(app: FastAPI):
     """Lifespan context manager for graceful startup and shutdown."""
     logger.info("Starting up Interactive Voice Agent Server.")
+    engine: Optional[NarrationEngine] = getattr(app.state, "narration_engine", None)
+    if isinstance(engine, NarrationEngine):  # a stand-in engine has no built-in server to manage
+        # Returns at once: the built-in model, when it is the provider, loads in a background task.
+        engine.start_builtin_if_selected()
     yield
     logger.info("Shutting down Interactive Voice Agent Server gracefully.")
-    engine: Optional[NarrationEngine] = getattr(app.state, "narration_engine", None)
-    if engine is not None:
-        engine.pause_narration()
+    try:
+        if engine is not None:
+            engine.pause_narration()
+    finally:
+        if isinstance(engine, NarrationEngine):
+            await engine.stop_builtin()  # whatever else fails on the way out, no llama-server outlives the app
     manager: Optional[ConnectionManager] = getattr(app.state, "connection_manager", None)
     if manager is not None:
         await manager.tasks.cancel_all()
@@ -197,6 +206,7 @@ def create_app(
     tts: Optional[Synthesizer] = None,
     search: Optional[SearchFn] = None,
     allowed_hosts: Optional[list[str]] = None,
+    builtin_factory: Optional[Callable[[str], BuiltinServer]] = None,
 ) -> FastAPI:
     """Create and configure the unified FastAPI application.
 
@@ -210,7 +220,8 @@ def create_app(
         llm_client: LLM client for the default NarrationEngine. Defaults to one built from `settings`.
         tts: Speech synthesizer for the default NarrationEngine. Defaults to the TTS chain the settings choose.
         search: Async web search for the default NarrationEngine. Defaults to `search_web`.
-        The last four are ignored when `narration_engine` is supplied.
+        builtin_factory: Builds the built-in model's server for a model id. Defaults to the supervised llama-server.
+        The last five are ignored when `narration_engine` is supplied.
         allowed_hosts: Host header names the server answers to. Defaults to loopback only; tests add `testserver`.
 
     Returns:
@@ -246,6 +257,7 @@ def create_app(
             settings=resolved_settings,
             tts=tts,
             search=search,
+            builtin_factory=builtin_factory,
         )
     )
     app.state.narration_engine = engine
@@ -326,7 +338,7 @@ def create_app(
         mgr: ConnectionManager = app.state.connection_manager
         return {
             "status": "ok",
-            "llm": eng.llm.get_config(),
+            "llm": eng.llm_config(),
             "voice": {
                 "active_voice": mgr.active_voice,
                 "cadence": mgr.cadence,
@@ -355,6 +367,7 @@ def create_app(
             provider=body.provider,
             model=body.model,
             web_search_enabled=body.web_search_enabled,
+            builtin_model=body.builtin_model,
         )
         if body.active_voice is not None:
             mgr.set_voice(body.active_voice)
@@ -368,7 +381,7 @@ def create_app(
 
         return {
             "status": "ok",
-            "llm": eng.llm.get_config(),
+            "llm": eng.llm_config(),
             "voice": {
                 "active_voice": mgr.active_voice,
                 "cadence": mgr.cadence,
