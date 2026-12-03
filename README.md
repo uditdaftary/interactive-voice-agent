@@ -137,6 +137,10 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible chat endpoint (Ollama's default shown) |
 | `VOICE_AGENT_LLM_MODEL` | `voice-agent` | Model name sent to that endpoint |
 | `VOICE_AGENT_LLM_API_KEY` | `local` | Bearer token for hosted providers; kept out of logged settings. Use an `https://` URL: the app warns when a key would go over plain `http://` to another machine |
+| `VOICE_AGENT_LLM_PROVIDER` | `ollama` | Which model answers: `ollama`, `openai`, `groq`, `together`, `custom`, `none` (no model: the closest passage is read aloud) or `builtin` (the app runs its own llama.cpp server). Any other lowercase name of up to 32 letters, digits, `_` or `-` is kept as given |
+| `VOICE_AGENT_BUILTIN_MODEL` | `qwen3.5-4b` | With `builtin`: `qwen3.5-4b` or `gpt-oss-20b` |
+| `VOICE_AGENT_BUILTIN_BACKEND` | `auto` | With `builtin`: `auto`, `cuda` or `cpu`. `auto` takes `cuda` when `nvidia-smi` reports CUDA 13.5 or newer |
+| `VOICE_AGENT_BUILTIN_START_TIMEOUT_S` | `180` | With `builtin`: seconds to wait for the server to load the model and answer a first request |
 | `VOICE_AGENT_WEB_SEARCH` | `true` | Ground answers with DuckDuckGo results; `0`, `false` or `no` turns it off |
 | `VOICE_AGENT_STT_INITIAL_PROMPT` | empty | Names or terms that bias Whisper decoding |
 | `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`. If the primary fails, the chain tries `edge` then `pyttsx3`, skipping the primary. Pocket is never a fallback |

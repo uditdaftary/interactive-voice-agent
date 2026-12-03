@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from voice_agent.orchestrator.state_machine import SessionStateName
+from voice_agent.settings import PROVIDER_NAME_PATTERN
 
 # ============================================================================
 # Shared field constraints (REST bodies and WebSocket client messages)
@@ -53,7 +54,7 @@ Cadence = Annotated[float, Field(ge=0.1, le=3.0, description="Playback speed cad
 QueryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_QUERY_CHARS)]
 BaseUrl = Annotated[str, AfterValidator(_check_base_url)]
 ApiKey = Annotated[str, StringConstraints(max_length=512)]
-ProviderName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_-]{1,32}$")]
+ProviderName = Annotated[str, StringConstraints(pattern=PROVIDER_NAME_PATTERN)]
 ModelName = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 

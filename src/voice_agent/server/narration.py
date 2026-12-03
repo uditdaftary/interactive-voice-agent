@@ -142,6 +142,7 @@ class NarrationEngine:
             self.llm = LLMClient(
                 base_url=self.settings.llm_base_url,
                 api_key=self.settings.llm_api_key,
+                provider=self.settings.llm_provider,
                 model=self.settings.llm_model,
                 web_search_enabled=self.settings.web_search_enabled,
             )
