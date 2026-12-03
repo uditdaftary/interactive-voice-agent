@@ -32,6 +32,15 @@ def wait_until(condition: Callable[[], bool], timeout_s: float = 5.0, interval_s
     return condition()
 
 
+def receive_event(ws: Any) -> dict[str, Any]:
+    """The next JSON message from a test WebSocket, skipping `vad_event`: the server sends those, at most ten a second,
+    whenever it is hearing audio, so a test that sends audio cannot count on the next message being the one it wants."""
+    while True:
+        message: dict[str, Any] = ws.receive_json()
+        if message["type"] != "vad_event":
+            return message
+
+
 class FakeTts:
     """A synthesizer that records `(text, voice_id, cadence)` and makes 24 kHz int16 silence sized by word count.
 
@@ -375,3 +384,34 @@ class PlayerSocket(RecordingSocket):
     async def wait_for_clips(self, count: int, timeout_s: float = 5.0) -> None:
         await self.wait_until(lambda: len(self.clips) >= count, timeout_s)
 
+
+class FakeInputStream:
+    """A PortAudio input stream that is not one: `callback` is what the driver's thread would call with each block."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.callback = kwargs["callback"]
+        self.started = self.stopped = self.closed = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeDriver:
+    """The stream factory the hub is given instead of `sounddevice.InputStream`. `fail` is raised when opening."""
+
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.fail = fail
+        self.streams: list[FakeInputStream] = []
+
+    def __call__(self, **kwargs: Any) -> FakeInputStream:
+        if self.fail is not None:
+            raise self.fail
+        self.streams.append(FakeInputStream(**kwargs))
+        return self.streams[-1]

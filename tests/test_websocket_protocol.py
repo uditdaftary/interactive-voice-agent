@@ -6,7 +6,7 @@ Validates:
 3. Client action message dispatch:
    - `select_voice`
    - `set_mic_source`
-   - `barge_in_trigger`
+   - `voice_start`
    - `set_cadence`
    - `playback_control`
 4. Bi-directional 24kHz binary PCM audio frame streaming.
@@ -16,11 +16,12 @@ Validates:
 """
 
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
 
-from fakes import FakeSearch, FakeTts
+from fakes import FakeDriver, FakeSearch, FakeTts, receive_event
 from voice_agent.server.app import create_app
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.server.schemas import (
@@ -36,7 +37,7 @@ def isolated_app():
     """Provides a fresh FastAPI app instance with an isolated ConnectionManager for each test."""
     manager = ConnectionManager()
     # Resuming narration synthesizes sentences, so keep TTS and search off the network.
-    app = create_app(connection_manager=manager, tts=FakeTts(), search=FakeSearch())
+    app = create_app(connection_manager=manager, tts=FakeTts(), search=FakeSearch(), host_stream_factory=FakeDriver())
     return app, manager
 
 
@@ -91,14 +92,14 @@ def test_client_set_mic_source_action(isolated_app) -> None:
             assert manager.mic_source == "host"
 
 
-def test_client_barge_in_trigger_action(isolated_app) -> None:
-    """Test barge_in_trigger increments generation, sets LISTENING, and broadcasts events."""
+def test_client_voice_start_action(isolated_app) -> None:
+    """Test voice_start increments generation, sets LISTENING, and broadcasts events."""
     app, manager = isolated_app
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as ws:
             _ = ws.receive_json()  # Initial state_sync
 
-            ws.send_json({"type": "barge_in_trigger"})
+            ws.send_json({"type": "voice_start"})
 
             # 1. Receives BargeInEventMessage
             barge_in_event = ws.receive_json()
@@ -177,7 +178,7 @@ def test_bidirectional_binary_pcm_audio_streaming(isolated_app) -> None:
         with client.websocket_connect("/ws") as ws:
             _ = ws.receive_json()  # Handshake
 
-            # Client -> Server: Stream 30ms 24kHz 16-bit PCM (720 samples * 2 bytes = 1440 bytes)
+            # Client -> Server: a 16 kHz 16-bit PCM chunk (720 samples * 2 bytes = 1440 bytes)
             pcm_chunk = b"\x01\x00" * 720
             ws.send_bytes(pcm_chunk)
 
@@ -196,7 +197,7 @@ def test_bidirectional_binary_pcm_audio_streaming(isolated_app) -> None:
             import asyncio
             segment_id = asyncio.run(manager.send_audio(synth_chunk, gap_s=0.25))
 
-            announcement = ws.receive_json()
+            announcement = receive_event(ws)  # the chunk was heard, so a vad_event may come first
             assert announcement == {"type": "audio_segment", "segment_id": segment_id, "generation": 0, "gap_s": 0.25}
             client_received = ws.receive_bytes()
             assert client_received == synth_chunk
@@ -316,3 +317,40 @@ def test_malformed_client_payload_resilience(isolated_app) -> None:
             resp = ws.receive_json()
             assert resp["type"] == "state_sync"
             assert resp["cadence"] == 1.1
+
+
+def test_push_to_talk_and_audio_say_so_when_the_audio_pipeline_is_not_running(isolated_app, caplog) -> None:
+    """A client used without the app's lifespan never starts the hub: a press must not wait in its queue for ever."""
+    app, manager = isolated_app
+    client = TestClient(app)  # no `with`: the lifespan, which starts the hub, does not run
+
+    with caplog.at_level(logging.WARNING, logger="voice_agent.server.connection_manager"):
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "voice_start"})
+            error = ws.receive_json()
+            assert error["type"] == "error" and "audio pipeline" in error["detail"]
+            for _ in range(3):
+                ws.send_bytes(bytes([1, 0]) * 480)
+            ws.send_json({"type": "voice_end"})
+            assert ws.receive_json()["type"] == "error"
+
+    assert manager.state == "PAUSED"
+    warnings = [r for r in caplog.records if "audio pipeline" in r.getMessage()]
+    assert len(warnings) == 1  # three frames and two presses, one line
+
+
+def test_audio_without_an_audio_pipeline_is_logged_once(isolated_app, caplog) -> None:
+    app, manager = isolated_app
+
+    with TestClient(app) as client, caplog.at_level(logging.WARNING, logger="voice_agent.server.connection_manager"):
+        manager.hub = None  # a bare router: nothing is attached
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            for _ in range(3):
+                ws.send_bytes(bytes([1, 0]) * 480)
+            ws.send_json({"type": "set_cadence", "cadence": 1.4})
+            assert ws.receive_json()["cadence"] == 1.4  # the frames before it were handled
+
+    warnings = [r for r in caplog.records if "audio pipeline" in r.getMessage()]
+    assert len(warnings) == 1 and "not attached" in warnings[0].getMessage()

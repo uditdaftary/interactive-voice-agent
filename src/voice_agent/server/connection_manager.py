@@ -4,7 +4,7 @@ Manages active client connections, session state synchronization,
 thread-safe broadcasting, and clean disconnection cleanup without memory leaks.
 """
 
-from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Union
 import asyncio
 import concurrent.futures
 import json
@@ -14,25 +14,27 @@ from dataclasses import dataclass
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from voice_agent.orchestrator.state_machine import SessionState, SessionStateName
+from voice_agent.orchestrator.state_machine import LISTENING_STATES, SessionState, SessionStateName
 from voice_agent.server.playback import PlaybackTracker
 from voice_agent.server.schemas import (
     AudioSegmentMessage,
     AudioStopMessage,
     BargeInEventMessage,
     ErrorMessage,
+    MicErrorMessage,
     StateSyncMessage,
+    VADEventMessage,
 )
 from voice_agent.server.tasks import TaskRegistry
 from voice_agent.settings import Settings
+
+if TYPE_CHECKING:
+    from voice_agent.audio.hub import AudioHub
 
 logger = logging.getLogger(__name__)
 
 # A client that cannot take a frame within this long is dropped rather than holding up every broadcast.
 SEND_TIMEOUT_S = 2.0
-
-# Session states in which microphone audio is recorded as a user turn.
-LISTENING_STATES = frozenset({"LISTENING"})
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,8 @@ class ConnectionManager:
 
         # Session defaults
         self._active_voice: str = "david-martinez"
+        # The microphone consumer, once the app has built one; until then a source change is only a setting.
+        self.hub: Optional["AudioHub"] = None
         self._mic_source: str = "browser"
         self._cadence: float = 1.0
         self._sentence_idx: int = 0
@@ -101,6 +105,9 @@ class ConnectionManager:
         # STT & Speech Turn-taking
         self._stt_engine: Optional[Any] = stt_engine
         self._accumulator: Optional[Any] = accumulator
+        self._stt_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._audio_pipeline_warned = False
+        self._hands_free = True
 
         # Optional callbacks for DSP / Orchestrator integration
         self._audio_sink: Optional[Callable[[bytes], Any]] = None
@@ -282,6 +289,59 @@ class ConnectionManager:
                 logger.exception("Error executing mic_source_change_callback")
 
     @property
+    def stt_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        """The one thread microphone turns are transcribed on. A second decode would only compete with the first for
+        the same cores while the user has moved on, so turns queue behind each other and the newest is answered.
+        Built on first use; uploads use the default executor."""
+        if self._stt_executor is None:
+            self._stt_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+        return self._stt_executor
+
+    def shutdown_stt_executor(self) -> None:
+        """Drop the decodes still waiting and let the running one finish on its own; nothing waits for it."""
+        executor, self._stt_executor = self._stt_executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def attach_hub(self, hub: "AudioHub") -> None:
+        """Make `hub` the microphone consumer: it learns of every owner change, which ends the old owner's audio."""
+        if self.hub is not None:
+            self._owner_listeners = [listener for listener in self._owner_listeners if listener != self.hub.on_owner_change]
+        self.hub = hub
+        self.add_owner_listener(hub.on_owner_change)
+
+    async def switch_mic_source(self, source: str) -> str:
+        """Listen to `source` ("browser" or "host") and record the one in effect afterwards, which is the browser when
+        the host microphone could not be opened (the clients are told with `mic_error`). The one entry point for a
+        source change, so the WebSocket and `/api/config` behave alike. Event loop only."""
+        hub = self.hub
+        effective = await hub.set_source(source) if hub is not None else source
+        self.set_mic_source(effective)
+        return effective
+
+    def announce_vad(self, *, speech_active: bool, dbfs: float, noise_floor_dbfs: float, threshold_dbfs: float) -> None:
+        """Send every tab the detector's level, for the HUD meter. The caller limits how often."""
+        self.broadcast_json_sync(
+            VADEventMessage(
+                speech_active=speech_active,
+                dbfs=round(dbfs, 2),
+                noise_floor_dbfs=round(noise_floor_dbfs, 2),
+                threshold_dbfs=round(threshold_dbfs, 2),
+            )
+        )
+
+    def warn_audio_pipeline_down(self, why: str) -> None:
+        """Say once, at WARNING, that microphone audio and push-to-talk have nowhere to go. The app starts its audio hub
+        with its lifespan, so this is a router used without one (a bare manager, or a client that skipped the lifespan)."""
+        if not self._audio_pipeline_warned:
+            self._audio_pipeline_warned = True
+            logger.warning("Microphone audio and push-to-talk are dropped: the audio pipeline %s.", why)
+
+    def announce_mic_error(self, detail: str) -> None:
+        """Tell every tab the host microphone could not be opened."""
+        self.broadcast_json_sync(MicErrorMessage(detail=detail))
+
+    @property
     def cadence(self) -> float:
         with self._lock:
             return self._cadence
@@ -289,6 +349,17 @@ class ConnectionManager:
     def set_cadence(self, cadence: float) -> None:
         with self._lock:
             self._cadence = cadence
+
+    @property
+    def hands_free(self) -> bool:
+        """Whether the speech detector may interrupt the agent and start a turn (on by default). Off, only Speak does;
+        the audio still flows, so Speak works and the meter moves. One setting for every tab and every microphone."""
+        with self._lock:
+            return self._hands_free
+
+    def set_hands_free(self, enabled: bool) -> None:
+        with self._lock:
+            self._hands_free = enabled
 
     @property
     def generation(self) -> int:
@@ -331,6 +402,18 @@ class ConnectionManager:
             if latency_ms > 0:
                 self._latency_ms = latency_ms
 
+    @staticmethod
+    def _require_event_loop(caller: str) -> None:
+        """Raise, before anything is changed, when `caller` runs on a thread that has no running event loop (such as
+        a PortAudio callback thread). A barge-in changes session state and starts tasks, which are loop-only; the
+        old failure was a race that showed up only under load. Skipped under `python -O`, so a release run pays
+        nothing for it."""
+        if __debug__:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                raise RuntimeError(f"{caller} must be called on the event loop, not from another thread") from None
+
     def announce_barge_in(
         self,
         flushed_samples: Optional[int] = None,
@@ -341,6 +424,7 @@ class ConnectionManager:
         invoke the registered pipeline callback. The state does not change here; a caller that moves the session
         makes the move after this, so clients see the event first. Call it on the event loop.
         """
+        self._require_event_loop("announce_barge_in")
         cb = None
         with self._lock:
             self._generation += 1
@@ -374,8 +458,9 @@ class ConnectionManager:
     ) -> BargeInEventMessage:
         """Trigger an instantaneous barge-in: announce it, drop a transcription that is still pending (the user is
         starting a newer turn, and the newest turn wins), and switch to LISTENING, which arms its deadline and stops
-        narration and any reply. Call it on the event loop.
+        narration and any reply. Call it on the event loop; off it, this raises (see `_require_event_loop`).
         """
+        self._require_event_loop("trigger_barge_in")
         event = self.announce_barge_in(flushed_samples, latency_ms)
         self.tasks.cancel("stt")
         self.session.enter_listening("barge_in")
@@ -482,6 +567,7 @@ class ConnectionManager:
                 tts_status=statuses.tts_status,
                 stt_status=statuses.stt_status,
                 web_speech_preview=statuses.web_speech_preview,
+                hands_free=self._hands_free,
             )
 
     @staticmethod

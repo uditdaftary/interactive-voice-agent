@@ -12,26 +12,25 @@ Adversarial Auditing & Stress Vectors:
    - Floating-point NaNs, +Infs, -Infs, and recovery to normal speech detection.
    - Full-scale square wave transitions, hangover bridging, and turn completion.
    - Ultra-low noise floor adaptation (-90 dBFS) and safe clamping (-60 dBFS).
-3. Resampling Stress:
+3. Resampling Stress (through the audio hub):
    - Multi-rate ingestion (8k, 11.025k, 16k, 22.05k, 24k, 44.1k, 48k, 96k, 192k).
    - Arbitrary fractional and unaligned chunk stream ingestion.
    - Bounded FIFO memory guarantees (no accumulation / leak).
    - Real-time throughput verification (< 2.0ms per 30ms frame).
-4. Concurrency & Latency:
-   - Rapid multi-threaded source switching ("browser", "virtual", "host") with concurrent feeds and drains.
+4. Latency:
    - Statistical re-verification of 1,000 atomic drain iterations (< 0.05ms).
-   - End-to-end barge-in latency budget (< 50ms).
+   (Source switching under concurrent feeds is tested in `test_audio_hub.py`, the server barge-in latency in
+   `test_benchmarks.py`.)
 """
 
-import threading
 import time
-from typing import List, Tuple
 import numpy as np
 import pytest
 
-from voice_agent.audio.hybrid import HybridMicrophoneBridge
-from voice_agent.audio.loopback import VirtualAudioDevice
+from voice_agent.audio.hub import AudioHub
 from voice_agent.audio.ring_buffer import AudioRingBuffer
+from voice_agent.server.connection_manager import ConnectionManager
+from voice_agent.settings import Settings
 from voice_agent.vad.energy_vad import VoiceActivityDetector
 
 
@@ -267,59 +266,59 @@ def test_transient_click_and_step_rejection() -> None:
     assert vad.is_speech is False, "Settled DC must remain silence"
 
 
-def test_extreme_floating_point_nans_infs_and_recovery() -> None:
-    """Feed floating-point NaNs and Infs into HybridMicrophoneBridge and verify VAD state recovery."""
-    bridge = HybridMicrophoneBridge(source="browser", input_sample_rate=24000)
+async def test_extreme_floating_point_nans_infs_and_recovery() -> None:
+    """Feed floating-point NaNs and Infs into the audio hub and verify VAD state recovery."""
+    hub = AudioHub(ConnectionManager(), settings=Settings(), on_utterance=lambda utterance: None)
+    hub.start()
 
-    # 1. Ingest frame of all NaNs
-    nan_chunk = np.full(720, np.nan, dtype=np.float32)
-    frames_processed_nan = bridge.feed_browser_pcm(nan_chunk)
-    assert frames_processed_nan == 1
-    assert bridge.vad.is_speech is False
-    assert not np.isnan(bridge.vad.noise_floor_dbfs)
-    assert not np.isnan(bridge.vad.threshold_dbfs)
+    # 1. Ingest a frame of all NaNs
+    hub.feed_browser(np.full(720, np.nan, dtype=np.float32), sample_rate=24000)
+    await hub.idle()
+    assert hub.vad.is_speech is False
+    assert not np.isnan(hub.vad.noise_floor_dbfs)
+    assert not np.isnan(hub.vad.threshold_dbfs)
 
-    # 2. Ingest frame of all +Inf and -Inf
-    inf_chunk = np.array([np.inf if i % 2 == 0 else -np.inf for i in range(720)], dtype=np.float32)
-    frames_processed_inf = bridge.feed_browser_pcm(inf_chunk)
-    assert frames_processed_inf == 1
-    assert not np.isinf(bridge.vad.noise_floor_dbfs)
+    # 2. Ingest a frame of all +Inf and -Inf
+    hub.feed_browser(np.array([np.inf if i % 2 == 0 else -np.inf for i in range(720)], dtype=np.float32), sample_rate=24000)
+    await hub.idle()
+    assert not np.isinf(hub.vad.noise_floor_dbfs)
 
     # 3. Verify clean recovery: feed genuine speech and assert reliable detection
     t = np.linspace(0, 0.03, 720, endpoint=False)
     speech_chunk = (0.7 * np.sin(2.0 * np.pi * 350.0 * t)).astype(np.float32)
-
     for _ in range(5):
-        bridge.feed_browser_pcm(speech_chunk)
+        hub.feed_browser(speech_chunk, sample_rate=24000)
+    await hub.idle()
 
-    assert bridge.vad.is_speech is True, "VAD must recover cleanly and detect speech following NaN/Inf feeds"
+    assert hub.vad.is_speech is True, "VAD must recover cleanly and detect speech following NaN/Inf feeds"
+    await hub.close()
 
 
 def test_full_scale_square_wave_transitions_and_hangover() -> None:
     """Test full-scale square wave transitions, 6-frame pause hangover, and 16-frame turn completion."""
-    bridge = HybridMicrophoneBridge(source="browser", input_sample_rate=24000)
+    vad = VoiceActivityDetector(sample_rate=16000, frame_duration_ms=30)
 
     # 400Hz full-scale square wave
-    period = 60
+    period = 40
     pattern = np.array([32767] * (period // 2) + [-32768] * (period // 2), dtype=np.int16)
-    square_frame = np.tile(pattern, 720 // period)
-    silence_frame = np.zeros(720, dtype=np.int16)
+    square_frame = np.tile(pattern, 480 // period)
+    silence_frame = np.zeros(480, dtype=np.int16)
 
     # Feed 3 speech frames
     for _ in range(3):
-        bridge.feed_browser_pcm(square_frame)
+        vad.process_frame(square_frame)
 
-    assert bridge.vad.is_speech is True
+    assert vad.is_speech is True
 
     # Feed silence and count exact hangover frames
     hangover_trues = 0
     turn_completion_frame = -1
 
     for frame_idx in range(25):
-        bridge.feed_browser_pcm(silence_frame)
-        if bridge.vad.is_speech:
+        vad.process_frame(silence_frame)
+        if vad.is_speech:
             hangover_trues += 1
-        if bridge.vad.is_turn_complete and turn_completion_frame == -1:
+        if vad.is_turn_complete and turn_completion_frame == -1:
             turn_completion_frame = frame_idx
 
     assert hangover_trues == 6, f"Expected exactly 6 hangover frames, got {hangover_trues}"
@@ -355,121 +354,64 @@ def test_ultra_low_noise_floor_and_clamping() -> None:
 # =============================================================================
 
 @pytest.mark.parametrize("sr", [8000, 11025, 16000, 22050, 24000, 44100, 48000, 96000, 192000])
-def test_resampling_stress_and_bounded_fifo(sr: int) -> None:
-    """Ingest varied sampling rates into HybridMicrophoneBridge and verify valid frames, bounded FIFO, and throughput."""
-    bridge = HybridMicrophoneBridge(source="browser", input_sample_rate=sr)
+async def test_resampling_stress_and_bounded_fifo(sr: int) -> None:
+    """Ingest varied sampling rates into the audio hub and verify valid frames, bounded FIFO, and throughput."""
+    hub = AudioHub(ConnectionManager(), settings=Settings(), on_utterance=lambda utterance: None)
+    hub.start()
+    frames: list[int] = []
+    real = hub.vad.process_frame
+    hub.vad.process_frame = lambda frame: frames.append(1) or real(frame)  # type: ignore[method-assign]  # counting the calls
     chunk_len = int(round(sr * 0.03))  # 30ms frame
     t = np.linspace(0, 0.03, chunk_len, endpoint=False)
-    sine_chunk = (0.6 * 32767 * np.sin(2.0 * np.pi * 350.0 * t)).astype(np.int16)
+    sine_chunk = (0.6 * 32767 * np.sin(2.0 * np.pi * 350.0 * t)).astype(np.int16).tobytes()
 
     # Warmup
-    bridge.feed_browser_pcm(sine_chunk, sample_rate=sr)
+    hub.feed_browser(sine_chunk, sample_rate=sr)
+    await hub.idle()
+    frames.clear()
 
     # Benchmark 100 consecutive 30ms frames (3 seconds of audio)
     t0 = time.perf_counter()
-    total_frames = 0
     for _ in range(100):
-        total_frames += bridge.feed_browser_pcm(sine_chunk, sample_rate=sr)
+        hub.feed_browser(sine_chunk, sample_rate=sr)
+    await hub.idle()
     t1 = time.perf_counter()
 
     avg_ms = ((t1 - t0) * 1000.0) / 100.0
 
-    assert 99 <= total_frames <= 101, f"Expected ~100 frames, got {total_frames} for {sr}Hz"
-    assert len(bridge._fifo) < 480, f"FIFO accumulated unboundedly: {len(bridge._fifo)}"
+    assert 99 <= len(frames) <= 101, f"Expected ~100 frames, got {len(frames)} for {sr}Hz"
+    assert len(hub._fifo) < 480, f"FIFO accumulated unboundedly: {len(hub._fifo)}"
     assert avg_ms < 2.0, f"Resampling throughput exceeded 2ms budget: {avg_ms:.3f}ms for {sr}Hz"
-    assert bridge.vad.is_speech is True, f"Speech was not detected for {sr}Hz"
+    assert hub.vad.is_speech is True, f"Speech was not detected for {sr}Hz"
+    await hub.close()
 
 
-def test_resampling_arbitrary_unaligned_chunk_sizes() -> None:
+async def test_resampling_arbitrary_unaligned_chunk_sizes() -> None:
     """Verify that arbitrary non-multiple chunk sizes stream through FIFO without drift or data loss."""
-    bridge = HybridMicrophoneBridge(source="browser", input_sample_rate=44100)
+    hub = AudioHub(ConnectionManager(), settings=Settings(), on_utterance=lambda utterance: None)
+    hub.start()
+    frames: list[int] = []
+    real = hub.vad.process_frame
+    hub.vad.process_frame = lambda frame: frames.append(1) or real(frame)  # type: ignore[method-assign]  # counting the calls
     unaligned_sizes = [17, 100, 313, 777, 1200]
 
     total_samples = 0
-    total_frames = 0
-
     for i in range(200):
         sz = unaligned_sizes[i % len(unaligned_sizes)]
-        chunk = np.zeros(sz, dtype=np.int16)
         total_samples += sz
-        total_frames += bridge.feed_browser_pcm(chunk, sample_rate=44100)
+        hub.feed_browser(np.zeros(sz, dtype=np.int16).tobytes(), sample_rate=44100)
+    await hub.idle()
 
     # Total expected 16kHz frames: (total_samples / 44100) / 0.03
     expected_frames = int((total_samples * (16000.0 / 44100.0)) // 480)
-    assert abs(total_frames - expected_frames) <= 1
-    assert len(bridge._fifo) < 480
+    assert abs(len(frames) - expected_frames) <= 1
+    assert len(hub._fifo) < 480
+    await hub.close()
 
 
 # =============================================================================
 # 4. Concurrency & Latency Verification Tests
 # =============================================================================
-
-def test_concurrent_source_switching_and_barge_in_stress() -> None:
-    """Stress multi-threaded race conditions during rapid source switching, feeding, and barge-in."""
-    rb = AudioRingBuffer(capacity_samples=240000, sample_rate=24000)
-    bridge = HybridMicrophoneBridge(source="browser", ring_buffer=rb)
-
-    stop_event = threading.Event()
-    errors: List[Tuple[str, Exception]] = []
-
-    def source_switcher():
-        sources = ["browser", "virtual", "host"]
-        i = 0
-        while not stop_event.is_set():
-            try:
-                bridge.set_source(sources[i % len(sources)])
-                i += 1
-                time.sleep(0.001)
-            except Exception as e:
-                errors.append(("source_switcher", e))
-
-    def audio_feeder():
-        chunk = np.zeros(720, dtype=np.int16)
-        while not stop_event.is_set():
-            try:
-                bridge.feed_browser_pcm(chunk)
-                bridge.step_virtual(720)
-                time.sleep(0.001)
-            except Exception as e:
-                errors.append(("audio_feeder", e))
-
-    def barge_in_spammer():
-        while not stop_event.is_set():
-            try:
-                rb.write(np.ones(1000, dtype=np.int16) * 500)
-                bridge.trigger_manual_barge_in()
-                time.sleep(0.002)
-            except Exception as e:
-                errors.append(("barge_in_spammer", e))
-
-    def ring_buffer_reader():
-        out = np.zeros(256, dtype=np.int16)
-        while not stop_event.is_set():
-            try:
-                rb.read_into(out)
-                time.sleep(0.001)
-            except Exception as e:
-                errors.append(("ring_buffer_reader", e))
-
-    threads = [
-        threading.Thread(target=source_switcher),
-        threading.Thread(target=audio_feeder),
-        threading.Thread(target=barge_in_spammer),
-        threading.Thread(target=ring_buffer_reader),
-    ]
-
-    for t in threads:
-        t.start()
-
-    time.sleep(2.0)
-    stop_event.set()
-
-    for t in threads:
-        t.join(timeout=2.0)
-
-    bridge.close()
-    assert len(errors) == 0, f"Encountered thread safety errors: {errors}"
-
 
 def test_atomic_buffer_drain_latency_stress_1000_iterations() -> None:
     """Stress test atomic ring buffer drain latency across 1,000 iterations (< 0.05ms budget)."""
@@ -508,58 +450,3 @@ def test_atomic_buffer_drain_latency_stress_1000_iterations() -> None:
     print(f"  P99:    {p99_lat:.5f} ms")
 
     assert mean_lat < 0.05, f"Mean drain latency {mean_lat:.5f}ms exceeded sub-0.05ms requirement!"
-
-
-def test_end_to_end_barge_in_latency_stress_100_iterations() -> None:
-    """Stress test end-to-end speech onset barge-in latency across 100 iterations (< 50ms budget)."""
-    iterations = 100
-    e2e_latencies_ms = []
-
-    for _ in range(iterations):
-        rb = AudioRingBuffer(capacity_samples=24000 * 5, sample_rate=24000)
-        vad = VoiceActivityDetector(sample_rate=16000, frame_duration_ms=30)
-        virtual_dev = VirtualAudioDevice(sample_rate=24000, chunk_size=720)
-
-        bridge = HybridMicrophoneBridge(
-            source="browser",
-            input_sample_rate=24000,
-            target_sample_rate=16000,
-            frame_duration_ms=30,
-            ring_buffer=rb,
-            vad=vad,
-            virtual_device=virtual_dev,
-        )
-
-        rb.write(np.ones(48000, dtype=np.int16) * 2000)
-
-        # Prime with 1 speech frame
-        t = np.linspace(0, 0.03, 720, endpoint=False)
-        speech_frame = (0.8 * 32767 * np.sin(2.0 * np.pi * 350.0 * t)).astype(np.int16).tobytes()
-        bridge.feed_browser_pcm(speech_frame)
-
-        # Measure end-to-end latency to halt
-        t0 = time.perf_counter()
-        bridge.feed_browser_pcm(speech_frame)
-        t1 = time.perf_counter()
-
-        e2e_ms = (t1 - t0) * 1000.0
-        e2e_latencies_ms.append(e2e_ms)
-
-        assert rb.size == 0
-        bridge.close()
-
-    arr = np.array(e2e_latencies_ms)
-    mean_lat = float(arr.mean())
-    max_lat = float(arr.max())
-    p95_lat = float(np.percentile(arr, 95))
-    p99_lat = float(np.percentile(arr, 99))
-
-    print("\n[STRESS VERIFICATION] 100 End-to-End Barge-In Runs:")
-    print(f"  Min:  {arr.min():.4f} ms")
-    print(f"  Max:  {max_lat:.4f} ms (Target: < 50.0 ms)")
-    print(f"  Mean: {mean_lat:.4f} ms")
-    print(f"  P95:  {p95_lat:.4f} ms")
-    print(f"  P99:  {p99_lat:.4f} ms")
-
-    assert mean_lat < 5.0, f"Mean barge-in latency {mean_lat:.4f}ms exceeded 5ms expected"
-    assert max_lat < 50.0, f"Max barge-in latency {max_lat:.4f}ms exceeded 50ms hard limit!"

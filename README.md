@@ -16,13 +16,13 @@ Audiobook-style readers are one-way. If you want to ask "who is that character?"
 - **Narration with a word cursor**: a sentence splitter that protects abbreviations, initials and decimals, a cursor (sentence and word), and cadence control from 0.1x to 3.0x.
 - **One listening tab**: the audio plays in one browser tab, and only that tab's microphone, Speak button and playback reports count. It is the tab that first sends microphone audio or picks the microphone, else the oldest one, so a tab without microphone permission still hears the narration. Other tabs get state and text, say "Audio is playing in another tab", and can take over with the Speak button. Pause, resume, next, previous, voice, cadence and typed questions work from any tab.
 - **Narration paced by the browser**: the browser reports each clip when it has finished playing. Narration stays one sentence ahead of what you hear (the next sentence is synthesized while the current one plays), the word cursor holds on the last word until the clip is done, and after an interruption a sentence you were partway through starts again about four words before where you stopped. If the browser never reports, narration pauses with an error after 30 seconds past the clip's estimated length; a reply goes on instead.
-- **Voice interruption**: the browser streams 16 kHz PCM over WebSocket. An energy-based turn accumulator keeps about one second of pre-roll so the first consonant is not clipped, ends a turn after a silence timeout, and caps a turn at 30 seconds. A barge-in bumps a generation counter, moves the session to `LISTENING`, resets the partial turn and tells the browser to stop playback.
+- **Voice interruption**: the browser streams 16 kHz PCM over WebSocket, and the server decides when you speak. One audio pipeline (`AudioHub`) runs a voice activity detector over it. Speech that starts while the agent narrates or answers is a barge-in: the generation counter goes up, the session moves to `LISTENING`, the partial turn is reset and the browser is told to stop playback. About one second of audio before the start of speech is kept, so the first consonant is not clipped; 1.4 seconds of silence ends the turn; a turn is cut at 30 seconds. The page has no speech detector of its own. See "Talking to it".
 - **Speech recognition**: faster-whisper on CPU (`tiny.en`) by default, or Moonshine Tiny in a local worker process (`VOICE_AGENT_STT_BACKEND=moonshine`), behind one backend protocol. A speech judge withholds output for audio that is too quiet or does not look like speech.
 - **Question answering**: BM25 passage retrieval over the loaded document with a boost for passages near the cursor, optional DuckDuckGo search grounding, and prompt sanitising. Answers come from a model behind an OpenAI-compatible endpoint, Ollama by default. If no model is reachable, the app reads the closest passage aloud instead.
 - **Speech synthesis**: Edge neural voices with per-character pitch and rate profiles. If the primary backend fails, the chain tries the fallbacks in order: `edge` then `pyttsx3` by default, set by `VOICE_AGENT_TTS_FALLBACKS`. Pocket TTS is never a default fallback; it is the primary with `VOICE_AGENT_TTS_PRIMARY=pocket`, or can be named in `VOICE_AGENT_TTS_FALLBACKS`.
 - **Local web UI**: a single-page dashboard served by the same FastAPI process, with live transcript, cursor, voice roster and telemetry over one WebSocket.
 - **Local-server safety**: loopback Host allowlist, same-origin checks on HTTP and WebSocket, JSON content-type enforcement, and validated request bodies.
-- **Audio building blocks with tests**: a thread-safe ring buffer whose drain applies a 2 ms fade and rejects stale writes by generation, a 30 ms-frame voice activity detector with DC blocking and an adaptive noise floor, a four-state barge-in state machine (`AgentStateMachine`), and a microphone bridge that can read the host microphone through `sounddevice`. The terminal demo uses the ring buffer and the state machine; the voice activity detector and the microphone bridge are used by the tests only. The web server uses none of the four (see limitations).
+- **Audio building blocks with tests**: a thread-safe ring buffer whose drain applies a 2 ms fade and rejects stale writes by generation, a 30 ms-frame voice activity detector with DC blocking and an adaptive noise floor, a four-state barge-in state machine (`AgentStateMachine`), and a host microphone source that reads the machine's own microphone through `sounddevice`. The terminal demo uses the ring buffer and the state machine. The web server uses the voice activity detector, through `AudioHub`, and the host microphone source when you choose it; it uses neither the ring buffer nor `AgentStateMachine` (see limitations).
 - **Tests**: a default suite that runs without network access or model downloads, plus opt-in `network` and `slow` markers.
 
 ## Architecture
@@ -31,8 +31,8 @@ Audiobook-style readers are one-way. If you want to ask "who is that character?"
 flowchart LR
     UI["Browser UI<br/>ui/index.html"] <-->|"JSON + audio over /ws"| WS["WebSocket router"]
     UI -->|"REST /api/*"| API["FastAPI app"]
-    WS --> Acc["Turn accumulator<br/>(energy threshold)"]
-    Acc --> STT["STT backend<br/>faster-whisper, or Moonshine (optional)"]
+    WS --> Hub["Audio hub<br/>(speech detector, turns)"]
+    Hub --> STT["STT backend<br/>faster-whisper, or Moonshine (optional)"]
     STT --> Nar["Narration engine"]
     API --> Nar
     Nar --> Cur["Sentences + BM25 index"]
@@ -42,9 +42,9 @@ flowchart LR
     WS --> Mgr["Connection manager<br/>(state, cursor, generation)"]
 ```
 
-During narration the engine synthesizes one sentence at a time, sends the audio to the browser, and advances a word cursor on a timer. When you speak, the turn accumulator collects the utterance and the speech recognizer transcribes it. The question is answered with passages retrieved around the cursor, the answer is spoken, and narration resumes.
+During narration the engine synthesizes one sentence at a time, sends the audio to the browser, and advances a word cursor on a timer. When you speak, the audio hub hears the start of speech, stops the narration, collects the utterance and hands it to the speech recognizer. The question is answered with passages retrieved around the cursor, the answer is spoken, and narration resumes.
 
-The terminal demo (`run_agent.py`) uses the ring buffer, the `AgentStateMachine` and the cursor tracker. The web server uses the cursor tracker, the turn accumulator (`SpeechTurnAccumulator`) and the session state machine (`SessionState`). The voice activity detector and the microphone bridge are used by the tests only.
+The terminal demo (`run_agent.py`) uses the ring buffer, the `AgentStateMachine` and the cursor tracker. The web server uses the cursor tracker, the audio hub (one queue and one consumer on the event loop, with the voice activity detector and `SpeechTurnAccumulator` behind it) and the session state machine (`SessionState`).
 
 ## Tech stack
 
@@ -67,6 +67,21 @@ python ui/serve.py                 # http://localhost:8000/ (optional port argum
 ```
 
 Open `http://localhost:8000/`. The server starts with a built-in excerpt titled "Night City: Santo Domingo Run" (`DEFAULT_STORY_SENTENCES` in `src/voice_agent/server/narration.py`). Use the playback controls to start or pause it, and use the interrupt box or the microphone button to ask a question. The page shows "No document loaded" until the first `/api/document` reply arrives, and keeps showing it if that request fails. Once the server reports its sentences, the excerpt is what the page shows. Uploading or pasting a document replaces the excerpt. `python -m voice_agent.server.app` starts the same server. `python run_agent.py` runs a terminal demo of the barge-in and resume flow with a scripted answer (`MockLLMClient`).
+
+## Talking to it
+
+The page streams your microphone to the server, and the server decides when you started and stopped speaking. There are two ways to start a turn.
+
+- **Hands-free** (the default). Speak at any time. Speech while the agent narrates or answers stops it and starts your turn. Speech while the follow-up window is open starts your turn. Speech while paused does nothing. A turn ends after 1.4 seconds of silence, and the question is transcribed.
+- **Speak** (push-to-talk). Click Speak (or press V), ask, and click Stop (click again, or press V again). Speak stops the agent at once and records everything until you click Stop. A pause of any length does not end the turn, so it also suits a quiet microphone.
+
+The Hands-free button is a setting of the server, shown the same in every tab, and only the tab that holds the microphone can change it (in another tab the button does nothing; press Speak there first to take the microphone). Turned off, the server's detector still runs and the level meter still moves, but it neither interrupts the agent nor starts a turn: only Speak does. That holds for the browser microphone and the host microphone alike. The page keeps streaming the microphone to the server either way.
+
+Three settings tune the detector (see the configuration table): `VOICE_AGENT_VAD_TURN_END_MS`, `VOICE_AGENT_VAD_ONSET_FRAMES` and `VOICE_AGENT_VAD_SPEECH_RMS`. The page's level meter shows what the server's detector measured (`vad_event`, at most ten a second).
+
+**Echo.** The server does not cancel echo, so with hands-free on, the agent's own voice through the speakers reaches the detector and can interrupt the agent. In the browser, the page asks for echo cancellation, noise suppression and automatic gain, and when the browser cancels the agent's voice it does not count as speech. The host microphone does not go through the browser and has no cancellation at all. Where the agent interrupts itself (some speakers and browsers, a loud room, and always on the host microphone with speakers), use headphones, or turn hands-free off and use Speak. With hands-free off nothing the microphone hears can start a barge-in or a turn, and Speak stops the agent itself.
+
+**Host microphone.** `POST /api/config` or the UI can set the microphone source to `host`. The server then opens the machine's own input device through `sounddevice` (16 kHz, mono) and ignores the browser's audio. If the device cannot be opened, the server logs a warning, sends every tab a `mic_error` message with the reason (the page shows it), and stays on the browser microphone. Nothing stands in for a microphone that is not there.
 
 ## What needs internet
 
@@ -138,7 +153,7 @@ Part of "Ready" is the check of the model file against its pinned SHA-256 before
 
 ```
 src/voice_agent/
-  audio/          Ring buffer, microphone bridge, virtual loopback device
+  audio/          Audio hub (the one microphone pipeline), host microphone source, ring buffer
   vad/            Energy-based voice activity detector
   stt/            Whisper and Moonshine backends, speech judge, utterance accumulator
   tts/            Edge, pyttsx3 and Pocket backends, fallback chain
@@ -176,6 +191,9 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_MOONSHINE_MODEL_DIR` | `models/stt/moonshine-tiny-en-int8` | Folder with the Moonshine model files |
 | `VOICE_AGENT_BARGE_IN_LISTEN_S` | `8.0` | Seconds the app waits for you after an interruption before it goes back to what it was doing; extended while you speak. After a click on Speak, the turn ends when you click Stop; only if Stop never comes does the wait start, after 30 seconds |
 | `VOICE_AGENT_WEB_SPEECH_PREVIEW` | `false` | Show the browser's Web Speech preview and let it answer a turn the server heard nothing in. Chrome sends that audio to Google, so it needs internet; only `1`, `true`, `yes` or `on` enable it |
+| `VOICE_AGENT_VAD_TURN_END_MS` | `1400` | Milliseconds of silence after speech that end a turn. Counted in 30 ms frames of audio (47 at the default), not by the clock. A whole number above zero |
+| `VOICE_AGENT_VAD_ONSET_FRAMES` | `2` | Consecutive 30 ms frames of speech that count as the start of speech, so a click does not interrupt the agent. A whole number above zero |
+| `VOICE_AGENT_VAD_SPEECH_RMS` | `0.008` | The quietest frame, as RMS on a scale where full scale is 1, that can count as speech. Lower it for a quiet microphone; a value too low makes room noise start turns. From 0.001 (the detector's floor, -60 dBFS; a lower value would do nothing, so it is refused) to below 1 |
 
 The provider, model, voice, cadence and microphone source can also be changed at runtime from the UI or with `POST /api/config`.
 
@@ -192,14 +210,15 @@ Both optional backends are installed only through extras, so the base install an
 
 - **Not offline by default.** The default primary voice is Edge TTS. See "What needs internet".
 - **Answers need a local model.** Without a reachable model the app handles a few local commands, reads the closest passage of the book aloud for a question, and says so in the HUD. `models/Modelfile` is marked as not checked against an Ollama install on this project's machine, so check the model's reply before relying on it.
-- **The ring buffer, voice activity detector, `AgentStateMachine` and host microphone bridge are not used by the web server.** The server detects speech with an energy threshold in `SpeechTurnAccumulator`, and its turns run on `SessionState`. The `host` microphone option is stored as a setting, but only browser audio reaches the server. Wiring the detector and the bridge in is the open engineering item.
-- **The app's barge-in latency is not measured.** `test_end_to_end_barge_in_latency_benchmark` in `tests/test_benchmarks.py` times `HybridMicrophoneBridge`, `VoiceActivityDetector` and `AudioRingBuffer`, which the web server does not run: from feeding a speech frame to draining a prefilled ring buffer, median under 50 ms over 100 runs. `test_e2e_barge_in_interruption_pipeline` asserts `latency_ms` under 50 ms, but its fixture passes the bridge's measured value into the connection manager. The server's own path is the client's `barge_in_trigger` message, which calls `trigger_barge_in()` with no arguments, so the server sends `null` for `latency_ms` and `flushed_samples` and the UI shows "not measured". Nothing times that path, from the client's speech detection to the flush. `test_rapid_barge_in_websocket_flooding` prints the elapsed time of 100 round trips and asserts no bound on it.
+- **The ring buffer and `AgentStateMachine` are not used by the web server.** Only the terminal demo uses them. The server's own audio path is `AudioHub`, with `SessionState` for the turns.
+- **The barge-in event carries no latency from the microphone.** `latency_ms` and `flushed_samples` are `null`, and the UI shows "not measured". `test_server_barge_in_latency_benchmark` in `tests/test_benchmarks.py` times the server's own part: from an onset frame reaching `AudioHub` to the barge-in having run, median under 50 ms over 100 runs (0.18 ms on the author's machine). It leaves out the browser's audio buffering, the network, and the 60 ms of speech the detector needs before it calls an onset. There is no measurement from the speaker's mouth to the audio stopping.
+- **No echo cancellation on the server.** In the browser the browser's own echo cancellation does the work; the host microphone has none, so with speakers it needs hands-free off. See "Talking to it".
 - **The ring-buffer drain benchmark** (`test_atomic_ring_buffer_drain_latency_benchmark` in `tests/test_benchmarks.py`) asserts a median drain under 1 ms over 1,000 runs. It covers the buffer only.
 - **The word cursor is timed, not aligned.** Highlighting steps at an estimated words-per-second rate and holds on the last word until the browser reports the clip played, rather than following audio timestamps. The resume point after an interruption is that estimate, minus four words.
 - **No authentication.** The server is meant for loopback use and rejects non-loopback Host headers. Do not expose it on a network.
 - **One session.** One narration engine and connection manager serve all connected clients, but only one tab plays audio and records (see "One listening tab").
 - **Sample content is themed on a Cyberpunk fan story.** The bundled story, character personas and voice names are fan material and are not affiliated with any rights holder. Voice reference clips are no longer tracked in this repository.
-Candidate next steps: wire the voice activity detector and the host microphone bridge into the server, and measure barge-in latency from the microphone so the UI can show a value.
+Candidate next steps: measure barge-in latency from the microphone so the UI can show a value, and cancel echo on the server for the host microphone.
 
 ## License
 

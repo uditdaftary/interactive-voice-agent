@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from fastapi.staticfiles import StaticFiles
 
+from voice_agent.audio.hub import AudioHub
 from voice_agent.builtin.server import BuiltinServer
 from voice_agent.document.parser import DOCUMENT_EXTENSIONS, DocumentParseError, DocumentParser
 from voice_agent.server.connection_manager import (
@@ -34,7 +35,7 @@ from voice_agent.server.schemas import (
     PlaybackControlRequest,
     TextDocumentRequest,
 )
-from voice_agent.server.websocket import router as websocket_router
+from voice_agent.server.websocket import router as websocket_router, utterance_sink
 from voice_agent.settings import Settings, load_settings
 from voice_agent.stt.backends import build_stt_backend
 from voice_agent.tts.backends import Synthesizer
@@ -178,20 +179,28 @@ async def lifespan(app: FastAPI):
     """Lifespan context manager for graceful startup and shutdown."""
     logger.info("Starting up Interactive Voice Agent Server.")
     engine: Optional[NarrationEngine] = getattr(app.state, "narration_engine", None)
+    hub: Optional[AudioHub] = getattr(app.state, "audio_hub", None)
+    if hub is not None:
+        hub.start()
     if isinstance(engine, NarrationEngine):  # a stand-in engine has no built-in server to manage
         # Returns at once: the built-in model, when it is the provider, loads in a background task.
         engine.start_builtin_if_selected()
     yield
     logger.info("Shutting down Interactive Voice Agent Server gracefully.")
     try:
-        if engine is not None:
-            engine.pause_narration()
+        if hub is not None:
+            await hub.close()  # first: no barge-in can start while the rest shuts down, and no input stream outlives the app
     finally:
-        if isinstance(engine, NarrationEngine):
-            await engine.stop_builtin()  # whatever else fails on the way out, no llama-server outlives the app
+        try:
+            if engine is not None:
+                engine.pause_narration()
+        finally:
+            if isinstance(engine, NarrationEngine):
+                await engine.stop_builtin()  # whatever else fails on the way out, no llama-server outlives the app
     manager: Optional[ConnectionManager] = getattr(app.state, "connection_manager", None)
     if manager is not None:
         await manager.tasks.cancel_all()
+        manager.shutdown_stt_executor()
         await manager.disconnect_all()
 
 
@@ -207,6 +216,7 @@ def create_app(
     search: Optional[SearchFn] = None,
     allowed_hosts: Optional[list[str]] = None,
     builtin_factory: Optional[Callable[[str], BuiltinServer]] = None,
+    host_stream_factory: Optional[Callable[..., Any]] = None,
 ) -> FastAPI:
     """Create and configure the unified FastAPI application.
 
@@ -223,6 +233,8 @@ def create_app(
         builtin_factory: Builds the built-in model's server for a model id. Defaults to the supervised llama-server.
         The last five are ignored when `narration_engine` is supplied.
         allowed_hosts: Host header names the server answers to. Defaults to loopback only; tests add `testserver`.
+        host_stream_factory: Opens the host microphone's input stream (the keyword arguments of
+            `sounddevice.InputStream`). Defaults to `sounddevice`; tests pass a fake, so none opens a real device.
 
     Returns:
         Configured FastAPI application instance.
@@ -261,6 +273,17 @@ def create_app(
         )
     )
     app.state.narration_engine = engine
+
+    # The one consumer of microphone audio. It is started with the app (see `lifespan`) and stopped before anything else.
+    hub = AudioHub(
+        manager,
+        settings=resolved_settings,
+        on_utterance=utterance_sink(app),
+        on_mic_error=manager.announce_mic_error,
+        host_stream_factory=host_stream_factory,
+    )
+    app.state.audio_hub = hub
+    manager.attach_hub(hub)
 
     # STT is built on first use by ensure_stt_engine; only an injected or pre-set engine is stored here.
     app.state.stt_engine = stt_engine if stt_engine is not None else manager.stt_engine
@@ -374,7 +397,7 @@ def create_app(
         if body.cadence is not None:
             mgr.set_cadence(body.cadence)
         if body.mic_source is not None:
-            mgr.set_mic_source(body.mic_source)
+            await mgr.switch_mic_source(body.mic_source)
 
         # Broadcast state synchronization to clients
         await mgr.broadcast_state()

@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from voice_agent.audio.hub import MicSource
 from voice_agent.builtin.manifest import load_manifest
 from voice_agent.orchestrator.state_machine import SessionStateName
 from voice_agent.settings import PROVIDER_NAME_PATTERN
@@ -32,7 +33,6 @@ MAX_QUERY_CHARS = 2000
 # The HUD's default "builtin" provider sends this placeholder instead of a URL (removed with that provider in S3.1).
 BUILTIN_ENDPOINT = "in-process"
 
-MicSource = Literal["browser", "host"]
 PlaybackAction = Literal["resume", "start", "pause", "stop", "next", "prev"]
 
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
@@ -107,10 +107,21 @@ class SetMicSourceMessage(BaseProtocolMessage):
     )
 
 
-class BargeInTriggerMessage(BaseProtocolMessage):
-    """Client request to trigger an instantaneous barge-in interruption."""
+class VoiceStartMessage(BaseProtocolMessage):
+    """The owner pressed push-to-talk. It acts as a barge-in, holds the turn open through pauses, and the turn ends on
+    the `voice_end` that follows. A hands-free turn has no start message: the server hears it begin."""
 
-    type: Literal["barge_in_trigger"] = "barge_in_trigger"
+    type: Literal["voice_start"] = "voice_start"
+    mode: Literal["ptt"] = Field(default="ptt", description="The only mode a client starts a turn in")
+
+
+class SetHandsFreeMessage(BaseProtocolMessage):
+    """The owner turned hands-free on or off. Off, the server's speech detector neither interrupts the agent nor starts a
+    turn, whichever microphone is in use; only Speak (`voice_start` and `voice_end`) does. The setting is carried in
+    every `state_sync`, so every tab shows the same toggle."""
+
+    type: Literal["set_hands_free"] = "set_hands_free"
+    enabled: Annotated[bool, Field(strict=True, description="True for hands-free, false for Speak only")]
 
 
 class SetCadenceMessage(BaseProtocolMessage):
@@ -224,7 +235,8 @@ class TextDocumentRequest(BaseModel):
 ClientMessage = Union[
     SelectVoiceMessage,
     SetMicSourceMessage,
-    BargeInTriggerMessage,
+    VoiceStartMessage,
+    SetHandsFreeMessage,
     SetCadenceMessage,
     PlaybackControlMessage,
     QueryInterruptionMessage,
@@ -294,6 +306,13 @@ class StateSyncMessage(BaseProtocolMessage):
     web_speech_preview: bool = Field(
         default=False,
         description="True when the browser's Web Speech preview (which sends audio to the browser vendor) may be used",
+    )
+    hands_free: bool = Field(
+        default=True,
+        description=(
+            "True when the server's speech detector may interrupt the agent and start a turn; false when only Speak does. "
+            "The same for every tab"
+        ),
     )
 
 
@@ -459,6 +478,13 @@ class ErrorMessage(BaseProtocolMessage):
     )
 
 
+class MicErrorMessage(BaseProtocolMessage):
+    """The host microphone could not be opened. The session stays on the browser microphone."""
+
+    type: Literal["mic_error"] = "mic_error"
+    detail: str = Field(..., description="What the audio driver said, cut to a short line")
+
+
 class ReplyErrorMessage(BaseProtocolMessage):
     """A reply could not be produced or spoken. The session carries on; nothing else about the failure is exposed."""
 
@@ -478,6 +504,7 @@ ServerMessage = Union[
     TelemetryMessage,
     UserSpeechTranscriptMessage,
     ReplyErrorMessage,
+    MicErrorMessage,
     AudioSegmentMessage,
     AudioStopMessage,
     ErrorMessage,
@@ -539,8 +566,11 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
             source = payload.get("source") or payload.get("mic_source") or "browser"
             return SetMicSourceMessage.model_validate({"source": source})
 
-        if msg_type in ("barge_in_trigger", "barge_in", "bargeintrigger"):
-            return BargeInTriggerMessage()
+        if msg_type in ("voice_start", "voicestart"):
+            return VoiceStartMessage.model_validate({"mode": payload.get("mode", "ptt")})
+
+        if msg_type in ("set_hands_free", "sethandsfree"):
+            return SetHandsFreeMessage.model_validate({"enabled": payload.get("enabled")})
 
         if msg_type in ("set_cadence", "setcadence"):
             return SetCadenceMessage.model_validate({"cadence": payload.get("cadence", 1.0)})

@@ -35,12 +35,12 @@ def voice_end(fallback: str | None) -> str:
 
 def listening_manager(*, with_audio: bool) -> ConnectionManager:
     manager = ConnectionManager(session=SessionState(listen_deadline_s=30.0, followup_window_s=30.0))
-    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE, silence_timeout_ms=60_000)
+    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE)
     manager.session.enter_listening("barge_in")
     if with_audio:
         manager.accumulator.arm()
         for _ in range(5):
-            manager.accumulator.feed(LOUD_20MS)
+            manager.accumulator.feed(LOUD_20MS, True)
     return manager
 
 

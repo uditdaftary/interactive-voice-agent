@@ -6,7 +6,7 @@ from typing import Any, NamedTuple
 import pytest
 from fastapi.testclient import TestClient
 
-from fakes import FakeLLM, FakeSearch, FakeTts
+from fakes import FakeDriver, FakeLLM, FakeSearch, FakeTts
 from voice_agent.server.app import create_app
 from voice_agent.server.connection_manager import ConnectionManager
 
@@ -21,7 +21,9 @@ class Rig(NamedTuple):
 def rig() -> Iterator[Rig]:
     llm = FakeLLM()
     manager = ConnectionManager()
-    app = create_app(connection_manager=manager, llm_client=llm, tts=FakeTts(), search=FakeSearch())
+    app = create_app(
+        connection_manager=manager, llm_client=llm, tts=FakeTts(), search=FakeSearch(), host_stream_factory=FakeDriver()
+    )
     with TestClient(app) as client:
         yield Rig(client, llm, manager)
 

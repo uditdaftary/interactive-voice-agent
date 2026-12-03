@@ -1,11 +1,9 @@
 from voice_agent.audio.ring_buffer import AudioRingBuffer
-from voice_agent.audio.loopback import VirtualAudioDevice
-from voice_agent.audio.hybrid import HybridMicrophoneBridge, VADTelemetry, BargeInEvent
+from voice_agent.audio.hybrid import HybridMicrophoneBridge
+from voice_agent.audio.hub import AudioHub
 
 __all__ = [
     "AudioRingBuffer",
-    "VirtualAudioDevice",
     "HybridMicrophoneBridge",
-    "VADTelemetry",
-    "BargeInEvent",
+    "AudioHub",
 ]

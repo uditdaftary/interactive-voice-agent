@@ -277,6 +277,7 @@ def test_a_turn_is_transcribed_by_the_backend_the_settings_choose(make_worker, m
 
     from fastapi.testclient import TestClient
 
+    from fakes import receive_event
     from voice_agent.server.app import create_app
     from voice_agent.server.connection_manager import ConnectionManager
     from voice_agent.stt import backends
@@ -292,13 +293,13 @@ def test_a_turn_is_transcribed_by_the_backend_the_settings_choose(make_worker, m
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()  # handshake state_sync
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         ws.receive_json()  # barge_in
         ws.receive_json()  # state_sync LISTENING
         ws.send_bytes(pcm)
         ws.send_json({"type": "voice_end"})
 
-        transcript = ws.receive_json()
+        transcript = receive_event(ws)
 
     assert transcript["type"] == "user_speech_transcript"
     assert transcript["transcript"] == "what is lucy"

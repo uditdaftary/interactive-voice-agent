@@ -200,8 +200,8 @@
               </span>
             </button>
 
-            <button type="button" class="btn" id="btn-handsfree-toggle" onclick="toggleHandsFree()" title="Auto-detect voice energy in browser mic">
-              <span id="handsfree-label" style="font-size:11.5px;">⚡ AUTO-VOICE VAD: ON</span>
+            <button type="button" class="btn" id="btn-handsfree-toggle" onclick="toggleHandsFree()" title="Hands-free: the server starts a turn when it hears you speak, and speech over the agent interrupts it. Off, only Speak does. This holds for either microphone.">
+              <span id="handsfree-label" style="font-size:11.5px;">Hands-free: on</span>
               <span class="tab">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle id="handsfree-dot" cx="8" cy="8" r="4" fill="var(--high)"/><circle cx="8" cy="8" r="6"/></svg>
               </span>
@@ -805,7 +805,19 @@
   // --- DIRECT MICROPHONE BARGE-IN & SPEECH RECOGNITION ---
   let speechRecognizer = null;
   let isVoiceListening = false;
-  let handsFreeDetectionEnabled = true;
+  // Hands-free is the server's setting, and every state_sync carries it, so every tab shows the same toggle. The page
+  // streams the microphone while it is the browser source and holds no speech detector of its own: the server decides
+  // when a turn starts, when it barges in and when it ends. With hands-free off it still hears the audio (the meter moves)
+  // but acts only on Speak.
+  let handsFreeEnabled = true;
+
+  function showHandsFree(enabled) {
+    handsFreeEnabled = enabled;
+    const label = document.getElementById('handsfree-label');
+    if (label) label.textContent = enabled ? 'Hands-free: on' : 'Hands-free: off';
+    const dot = document.getElementById('handsfree-dot');
+    if (dot) dot.style.display = enabled ? '' : 'none';
+  }
 
   function unlockAudioPlayback() {
     if (wsClient) {
@@ -826,11 +838,11 @@
   }
 
   function toggleHandsFree() {
-    handsFreeDetectionEnabled = !handsFreeDetectionEnabled;
-    const label = document.getElementById('handsfree-label');
-    if (label) label.textContent = handsFreeDetectionEnabled ? '⚡ AUTO-VOICE VAD: ON' : '⚡ AUTO-VOICE VAD: OFF';
-    const dot = document.getElementById('handsfree-dot');
-    if (dot) dot.style.display = handsFreeDetectionEnabled ? '' : 'none';
+    if (!requireConnection()) return;
+    // Only the tab that holds the microphone may change the setting, and a setting is not a reason to take the
+    // microphone: a tab that does not hold it sends the message anyway and the server drops it. The toggle changes only
+    // when the state_sync that every tab shows arrives.
+    wsClient.send({ type: 'set_hands_free', enabled: !handsFreeEnabled });
   }
 
   // The browser's own speech recognition is an online service: Chrome sends the audio to a third party. It runs only
@@ -1049,7 +1061,7 @@
   // --- BARGE-IN INTERRUPTION PROTOCOL ---
   function triggerBargeIn() {
     if (!requireConnection()) return;
-    wsClient.send({ type: 'barge_in_trigger' });
+    wsClient.send({ type: 'voice_start', mode: 'ptt' });
 
     currentState = 'BARGE_IN';
     updateStateUI();
@@ -1777,6 +1789,10 @@
         case 'reply_error':
           showStatusError(`Reply failed: ${errorDetail(msg)}`);
           break;
+        case 'mic_error':
+          // The server stays on the browser microphone and says so in the state_sync that follows.
+          showStatusError(`Host microphone unavailable: ${errorDetail(msg)}`);
+          break;
         case 'error':
           showStatusError(msg.detail === 'playback stalled'
             ? 'Playback stalled. Press play to continue.'
@@ -1830,6 +1846,9 @@
       }
       if (msg.mic_source) {
         switchMicSource(msg.mic_source, false);
+      }
+      if (msg.hands_free !== undefined) {
+        showHandsFree(msg.hands_free);
       }
       if (msg.cadence !== undefined) {
         setCadence(msg.cadence, null, false);
@@ -2018,47 +2037,6 @@
             }
             this._downsamplePhase = phase - input.length;
             downsampled = outBuf.subarray(0, outCount);
-          }
-
-          // Hands-free voice barge-in detection on downsampled 16kHz buffer
-          if (handsFreeDetectionEnabled && this.isMicOwner && currentState === 'NARRATING' && !isVoiceListening) {
-            let sumSquares = 0.0;
-            for (let i = 0; i < downsampled.length; i++) {
-              sumSquares += downsampled[i] * downsampled[i];
-            }
-            const rms = downsampled.length > 0 ? Math.sqrt(sumSquares / downsampled.length) : 0;
-            if (rms > 0.013) {
-              startDirectVoiceBargeIn();
-            }
-          }
-
-          // Real-time conversational pause/silence detection during active voice listening
-          if (isVoiceListening) {
-            let sumSq = 0.0;
-            for (let i = 0; i < downsampled.length; i++) {
-              sumSq += downsampled[i] * downsampled[i];
-            }
-            const rms = downsampled.length > 0 ? Math.sqrt(sumSq / downsampled.length) : 0;
-            if (rms > 0.005) {
-              this._clientVoiceDetected = true;
-              this._clientSilenceStart = 0;
-              const textEl = document.getElementById('speech-ticker-text');
-              if (textEl && (!textEl.innerText || textEl.innerText.startsWith('🔴 RECORDING:') || textEl.innerText.includes('Listening'))) {
-                textEl.innerText = '🔴 SPEAKING: Voice energy detected... Speak your question, then click STOP';
-              }
-            } else if (this._clientVoiceDetected) {
-              const now = performance.now();
-              if (!this._clientSilenceStart) {
-                this._clientSilenceStart = now;
-              } else if (now - this._clientSilenceStart > 1500) {
-                this._clientVoiceDetected = false;
-                this._clientSilenceStart = 0;
-                stopDirectVoiceBargeIn();
-              }
-            }
-          } else {
-            this._clientVoiceDetected = false;
-            this._clientSilenceStart = 0;
           }
 
           const pcm16 = new Int16Array(downsampled.length);

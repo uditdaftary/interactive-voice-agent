@@ -24,6 +24,9 @@ BuiltinBackend = Literal["auto", "cuda", "cpu"]
 BUILTIN_BACKENDS: tuple[BuiltinBackend, ...] = ("auto", "cuda", "cpu")
 
 _FALSE_SPELLINGS = frozenset({"0", "false", "no"})
+# The quietest speech level the setting accepts: the detector clamps its threshold at -60 dBFS (RMS 0.001), so a lower
+# setting would do nothing. A test pins this to the detector's own floor.
+MIN_SPEECH_RMS = 0.001
 _TRUE_SPELLINGS = frozenset({"1", "true", "yes", "on"})
 
 
@@ -88,6 +91,14 @@ class Settings:
     # TTS: the backends tried, in order, after the primary. Empty means the primary alone.
     tts_fallbacks: tuple[str, ...] = DEFAULT_TTS_FALLBACKS
 
+    # Server-side speech detection (the one place that decides when you started and stopped speaking). The silence that
+    # ends a turn; how many consecutive loud 30 ms frames count as the start of speech; and the RMS (0 to 1 of full
+    # scale) of the quietest frame that counts as loud. 0.008 sits under the 0.010 a quiet voice measures, so the
+    # high-pass filter's loss on a low voice cannot push such a frame under it.
+    vad_turn_end_ms: int = 1400
+    vad_onset_frames: int = 2
+    vad_speech_rms: float = 0.008
+
 
 def _provider_name(raw: str | None, default: str) -> str:
     """Lower case and stripped. A name `/api/config` would reject fails here, at load, not at the first request."""
@@ -141,6 +152,33 @@ def _positive_seconds(raw: str | None, default: float, variable: str) -> float:
     return seconds
 
 
+def _positive_int(raw: str | None, default: int, variable: str) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{variable} must be a whole number; got {raw!r}") from None
+    if value <= 0:
+        raise ValueError(f"{variable} must be greater than zero; got {raw!r}")
+    return value
+
+
+def _rms_level(raw: str | None, default: float, variable: str) -> float:
+    if raw is None:
+        return default
+    try:
+        level = float(raw)
+    except ValueError:
+        raise ValueError(f"{variable} must be a number from {MIN_SPEECH_RMS} to below 1; got {raw!r}") from None
+    if not math.isfinite(level) or not MIN_SPEECH_RMS <= level < 1.0:
+        raise ValueError(
+            f"{variable} must be at least {MIN_SPEECH_RMS} (the detector never judges a frame quieter than -60 dBFS "
+            f"to be speech, so a lower value would do nothing) and less than 1; got {raw!r}"
+        )
+    return level
+
+
 def _env_bool(raw: str | None, default: bool) -> bool:
     if raw is None:
         return default
@@ -189,4 +227,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             defaults.builtin_start_timeout_s,
             "VOICE_AGENT_BUILTIN_START_TIMEOUT_S",
         ),
+        vad_turn_end_ms=_positive_int(source.get("VOICE_AGENT_VAD_TURN_END_MS"), defaults.vad_turn_end_ms, "VOICE_AGENT_VAD_TURN_END_MS"),
+        vad_onset_frames=_positive_int(
+            source.get("VOICE_AGENT_VAD_ONSET_FRAMES"), defaults.vad_onset_frames, "VOICE_AGENT_VAD_ONSET_FRAMES"
+        ),
+        vad_speech_rms=_rms_level(source.get("VOICE_AGENT_VAD_SPEECH_RMS"), defaults.vad_speech_rms, "VOICE_AGENT_VAD_SPEECH_RMS"),
     )

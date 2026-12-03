@@ -54,12 +54,49 @@ REMOVED = [
     "reconnectInterval",
     # Assigned to when the server's document arrives: a const makes that throw, and the catch hid it.
     "const STORY_PARAGRAPHS",
+    # The page's own speech detection: the server decides when a turn starts and ends, from the audio the page streams.
+    "handsFreeDetectionEnabled",
+    "_clientVoiceDetected",
+    "_clientSilenceStart",
+    "rms > 0.013",
+    "rms > 0.005",
+    "AUTO-VOICE VAD",
+    # The old push-to-talk message: the server answers `voice_start`.
+    "barge_in_trigger",
 ]
 
 
 @pytest.mark.parametrize("text", REMOVED)
 def test_hud_has_no_simulation_second_server_or_invented_number(text: str) -> None:
     assert text not in HUD_SOURCE
+
+
+def microphone_handler() -> str:
+    start = HUD_SOURCE.index("this.micProcessor.onaudioprocess")
+    return HUD_SOURCE[start : HUD_SOURCE.index("source.connect(this.micProcessor)", start)]
+
+
+def test_the_microphone_handler_sends_audio_and_decides_nothing() -> None:
+    handler = microphone_handler()
+    for detector in ("sqrt", "rms", "threshold", "silence", "triggerBargeIn", "startDirectVoiceBargeIn", "stopDirectVoiceBargeIn"):
+        assert detector not in handler, f"the microphone handler contains {detector!r}: the server decides, not the page"
+    assert "this.send(pcm16.buffer)" in handler
+
+
+def test_hands_free_is_the_servers_setting_and_the_page_streams_while_the_browser_is_the_source() -> None:
+    handler = microphone_handler()
+    assert "micShouldStream" not in HUD_SOURCE  # the page no longer decides when audio is sent
+    assert "if (!this.isConnected || this.micSource !== 'browser') return;" in handler
+    assert "{ type: 'set_hands_free', enabled: !handsFreeEnabled }" in HUD_SOURCE
+    assert "if (msg.hands_free !== undefined) {" in HUD_SOURCE  # every tab shows what the server says
+    toggle = HUD_SOURCE[HUD_SOURCE.index("function toggleHandsFree()") : HUD_SOURCE.index("function toggleHandsFree()") + 900]
+    assert "handsFreeEnabled = " not in toggle  # the toggle changes when the state_sync arrives, not when it is clicked
+    assert "set_mic_source" not in toggle  # a setting does not take the microphone from the tab that holds it
+
+
+def test_speak_sends_voice_start_and_the_page_shows_a_host_microphone_that_would_not_open() -> None:
+    assert "{ type: 'voice_start', mode: 'ptt' }" in HUD_SOURCE
+    assert "case 'mic_error':" in HUD_SOURCE
 
 
 def test_hud_audio_banner_says_what_to_do_in_plain_words() -> None:
