@@ -281,6 +281,7 @@ class AudioHub:
                 return source
             self._accepting = None
             self.new_epoch()
+            self._manager.clear_audio_turn()  # what was heard from the old source is not the start of the next turn
             try:
                 if self._source == "host":
                     await asyncio.to_thread(self._host.close)

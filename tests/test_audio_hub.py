@@ -836,3 +836,20 @@ async def test_a_closed_hub_refuses_a_switch_and_opens_nothing() -> None:
 
     assert driver.streams == []
     rig.manager.session.transition("PAUSED", "test over")
+
+
+async def test_a_switch_in_the_middle_of_a_turn_drops_the_half_turn_of_the_old_source() -> None:
+    """LISTENING, the user is mid-question on the browser microphone, and the source becomes the host: the half
+    question is not kept to be glued in front of the next one."""
+    rig = host_rig(FakeDriver())
+    rig.manager.session.enter_listening("test")
+    await rig.send(pcm(0.0, 5))
+    await rig.send(pcm(SPEECH, 6, start_frame=5))
+    assert rig.manager.accumulator.is_speaking
+
+    await rig.hub.set_source("host")
+
+    assert not rig.manager.accumulator.is_speaking
+    assert rig.manager.accumulator.flush() is None
+    assert rig.manager.accumulator._pre_roll_buffer == []  # the old source's lead-in goes with it
+    await finish(rig)
