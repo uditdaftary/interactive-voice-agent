@@ -43,7 +43,7 @@ if config.get("mode") == "load-error":
 if config.get("mode") == "never-ready":
     time.sleep(120)
 time.sleep(config.get("ready_delay_s", 0))
-send({"type": "ready", "engine": "moonshine-tiny-en-int8", "kind": "moonshine", "threads": 1, "loadMs": 1})
+send({"type": "ready", "engine": "moonshine-tiny-en-int8", "threads": 1, "loadMs": 1})
 
 audio_bytes = 0
 for line in sys.stdin:

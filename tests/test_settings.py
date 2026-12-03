@@ -140,8 +140,8 @@ def test_builtin_settings_reject_nonsense_at_load(name: str, raw: str) -> None:
 def test_the_new_settings_come_last_and_fast_leaves_them_alone() -> None:
     names = [field.name for field in dataclasses.fields(Settings)]
     first = names.index("llm_provider")
-    assert names[first : first + 4] == ["llm_provider", "builtin_model", "builtin_backend", "builtin_start_timeout_s"]
-    assert names.index("vad_turn_end_ms") > names.index("builtin_start_timeout_s")  # appended after them, at the end
+    assert names[first : first + 5] == ["llm_provider", "builtin_model", "builtin_backend", "builtin_start_timeout_s", "tts_fallbacks"]
+    assert names[-3:] == ["vad_turn_end_ms", "vad_onset_frames", "vad_speech_rms"]  # appended after them, at the end
     assert Settings.fast().builtin_start_timeout_s == 180.0  # waiting for a model to load is not pacing
 
 

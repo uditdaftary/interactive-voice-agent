@@ -404,13 +404,17 @@ _BACKEND_FACTORIES: dict[str, Callable[[], TtsBackend]] = {
 }
 # The names a setting may choose from; settings validates against this, so the two cannot drift apart.
 TTS_BACKEND_NAMES: tuple[str, ...] = tuple(_BACKEND_FACTORIES)
-# The default fallbacks. Pocket is only ever the primary: a fallback would load its model for every sentence edge-tts drops.
-_FALLBACK_ORDER: tuple[str, ...] = ("edge", "pyttsx3")
+# The fallbacks used when VOICE_AGENT_TTS_FALLBACKS is unset. Pocket is not among them: a failed model load is retried after each
+# cooldown, so as a fallback it would be retried in the middle of narration.
+DEFAULT_TTS_FALLBACKS: tuple[str, ...] = ("edge", "pyttsx3")
 
 
-def build_tts(primary: str = "edge") -> ChainedTts:
-    """The primary backend first, then the default fallbacks in their own order."""
-    if primary not in _BACKEND_FACTORIES:
-        raise ValueError(f"unknown TTS backend {primary!r}; expected one of {sorted(_BACKEND_FACTORIES)}")
-    order = [primary, *(name for name in _FALLBACK_ORDER if name != primary)]
+def build_tts(primary: str = "edge", fallbacks: Sequence[str] = DEFAULT_TTS_FALLBACKS) -> ChainedTts:
+    """The primary backend first, then the fallbacks in the order given. A fallback equal to the primary, or repeated, is tried once."""
+    for name in (primary, *fallbacks):
+        if name not in _BACKEND_FACTORIES:
+            raise ValueError(f"unknown TTS backend {name!r}; expected one of {sorted(_BACKEND_FACTORIES)}")
+    order = list(dict.fromkeys((primary, *fallbacks)))
+    # Names only: the chain is logged once, when the narration engine builds it.
+    logger.info("TTS chain: %s", ", ".join(order))
     return ChainedTts([_BACKEND_FACTORIES[name]() for name in order])
