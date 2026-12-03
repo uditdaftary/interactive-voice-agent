@@ -225,7 +225,9 @@ class BuiltinServer:
         port: int | None = None
         # A short connect timeout: on Windows a refused connection to a port nothing listens on yet can take two seconds
         # to fail, which would hide both the moment the server starts listening and the moment the process exits.
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=0.3)) as client:
+        # `trust_env=False`: no proxy from the environment or, on Windows, the registry. A proxy would see the health check
+        # and the key, and would answer for a port the child never opened.
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=0.3), trust_env=False) as client:
             while True:
                 if self._stopped:
                     return "stopped", 0

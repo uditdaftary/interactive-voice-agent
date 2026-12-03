@@ -323,6 +323,26 @@ async def test_the_key_goes_to_the_port_the_child_announced_and_only_after_a_key
         await server.stop()
 
 
+async def test_the_health_check_and_the_key_ignore_a_proxy_in_the_environment(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, listener: Listener
+) -> None:
+    """A proxy (set in the environment, or in the Windows registry, which the same switch ignores) would see the key and
+    could answer for a port the child never opened."""
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # nothing listens there
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    child = ScriptedProcess(pid=1234)
+    serve_on(monkeypatch, listener, child)
+    server = make_server(root, manifest, launcher=None, start_timeout_s=3.0)
+    try:
+        await server.start()
+        assert server.status == "ok"
+        assert [path for path, _ in listener.requests] == ["/health", "/v1/chat/completions"]
+    finally:
+        await server.stop()
+
+
 @pytest.mark.parametrize(
     "announce",
     [
