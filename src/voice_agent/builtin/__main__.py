@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import zipfile
 from collections.abc import Sequence
 
 from voice_agent.builtin.fetch import FetchError, fetch
@@ -25,7 +26,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")  # shows why `auto` chose its backend
     try:
         fetch(args.model, args.backend)
-    except FetchError as exc:
+    except (FetchError, OSError, zipfile.BadZipFile) as exc:  # a full disk or a damaged zip is an error line, not a traceback
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

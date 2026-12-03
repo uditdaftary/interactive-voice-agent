@@ -684,6 +684,24 @@ def test_cli_reports_a_fetch_error_on_stderr_with_exit_code_1(
     assert "error: disk full" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [OSError(28, "No space left on device"), zipfile.BadZipFile("File is not a zip file")],
+    ids=["disk-full", "damaged-zip"],
+)
+def test_cli_turns_system_and_zip_errors_into_one_error_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: Exception
+) -> None:
+    def failing(model: str, backend: str) -> None:
+        raise failure
+
+    monkeypatch.setattr(cli, "fetch", failing)
+    assert cli.main(["fetch", "--backend", "cpu"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error: ")
+    assert len(err.strip().splitlines()) == 1
+
+
 def test_cli_passes_the_default_model_and_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(cli, "fetch", lambda model, backend: calls.append((model, backend)))
