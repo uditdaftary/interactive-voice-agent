@@ -172,6 +172,8 @@ async def test_switching_away_stops_the_server_and_restores_the_endpoint_that_wa
     await until(lambda: engine.statuses().llm_status == "ok")
     assert (engine.llm.base_url, engine.llm.api_key) == ("http://127.0.0.1:9/tiny", "stub-key")
     assert engine.llm_config()["has_api_key"] is False  # the server's random key is not one the user entered
+    # The form is shown the endpoint that comes back with another provider, not the server's own address.
+    assert (engine.llm_config()["base_url"], engine.llm_config()["model"]) == (EXTERNAL["llm_base_url"], EXTERNAL["llm_model"])
 
     engine.configure_llm(provider="ollama")
     await until(lambda: tally.servers[0].stops == 1)

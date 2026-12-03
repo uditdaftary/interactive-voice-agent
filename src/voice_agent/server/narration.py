@@ -218,6 +218,8 @@ class NarrationEngine:
         config["builtin_model"] = self._builtin_model
         if config.get("provider") == "builtin":
             config["has_api_key"] = False  # the built-in server's random key is not one the user entered
+            for name in ("base_url", "model"):  # not the server's own address: the form shows what comes back with another provider
+                config[name] = self._external_endpoint.get(name, config.get(name))
         return config
 
     def configure_llm(self, **fields: Any) -> None:
