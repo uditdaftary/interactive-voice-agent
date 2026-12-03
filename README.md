@@ -87,6 +87,10 @@ Questions that interrupt the narration go to a model served on this machine by [
 
 Without a reachable model the app reads the closest passage of the book aloud after "From the text:" (or says "My language model is offline. Check the model settings." when nothing matches), shows the cause in the HUD, and logs it (nothing listening, rejected key, server error, or an empty reply). The `none` provider is that same no-model mode on purpose, and makes no request. Greetings and the pause, resume and repeat commands are handled locally either way. Changes made through `/api/config` last until the server restarts.
 
+## Built-in model: credits
+
+`python -m voice_agent.builtin fetch` downloads a pinned [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` (MIT) and a model (Qwen3.5-4B or gpt-oss-20b, both Apache-2.0) from their publishers, checking each file against the size and SHA-256 in the manifest. Nothing is redistributed by this repository. Licenses, authors and sources are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Project layout
 
 ```
