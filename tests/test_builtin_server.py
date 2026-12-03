@@ -8,8 +8,10 @@ starting a process.
 
 import asyncio
 import socket
+import threading
 import time
-from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -155,8 +157,10 @@ async def test_the_command_binds_loopback_keeps_the_key_out_of_argv_and_uses_the
     assert len(key) >= 32
     assert all(key not in part for part in cpu)
     assert len({key, cuda_kwargs["env"]["LLAMA_API_KEY"], third_kwargs["env"]["LLAMA_API_KEY"]}) == 3
-    ports = {c[c.index("--port") + 1] for c in (cpu, cuda)}
-    assert all(0 < int(port) < 65536 for port in ports)
+    for command in (cpu, cuda):
+        # The system picks the port when the server binds, and the server logs it: no port is chosen and then left
+        # free for another program to take before the server does.
+        assert command[command.index("--port") + 1] == "0"
 
 
 # --------------------------------------------------------------------- with a fake server
@@ -215,6 +219,177 @@ async def test_start_timeout_kills_the_child_and_reports_it(
     assert "did not become ready within 0.6 s" in server.detail
     assert server.pid is None
     assert time.monotonic() - started < 10
+
+
+# ------------------------------------------------- the key goes only to the child, never to whoever is on the port
+
+
+class Listener(ThreadingHTTPServer):
+    """A server in this process that answers `/health` and chat requests, and records who sent a key."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), ListenerHandler)
+        self.requests: list[tuple[str, str | None]] = []  # (path, Authorization header)
+        self.after_health: Callable[[], None] = lambda: None
+        self.after_chat: Callable[[], None] = lambda: None
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+
+class ListenerHandler(BaseHTTPRequestHandler):
+    server: Listener
+
+    def _reply(self, body: bytes = b"{}") -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self.server.requests.append((self.path, self.headers.get("Authorization")))
+        self._reply(b'{"status":"ok"}')
+        self.server.after_health()
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.server.requests.append((self.path, self.headers.get("Authorization")))
+        self._reply(b'{"choices":[{"message":{"content":"x"}}]}')
+        self.server.after_chat()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def listener() -> Iterator[Listener]:
+    server = Listener()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=2)
+
+
+class ScriptedProcess(ExitedProcess):
+    """A child that is alive until the test says it is not. Its pid is what the port check compares with."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__()
+        self.pid = pid
+        self.alive = True
+        self.killed = False
+
+    def poll(self) -> int | None:
+        return None if self.alive else self.returncode
+
+    def die(self, code: int = 5) -> None:
+        self.alive = False
+        self.returncode = code
+
+    def terminate(self) -> None:
+        self.die(-15)
+
+    def kill(self) -> None:
+        self.killed = True
+        self.die(-9)
+
+
+def serve_on(
+    monkeypatch: pytest.MonkeyPatch, listener: Listener, process: ScriptedProcess, announce: str | None = None
+) -> None:
+    """`Popen` returns `process`, whose log gets the line llama-server prints once it listens (by default, on the
+    listener's port)."""
+    line = announce if announce is not None else f"srv  server_on_li: listening on http://127.0.0.1:{listener.port}\n"
+
+    def popen(command: list[str], **kwargs: Any) -> ScriptedProcess:
+        kwargs["stdout"].write(line.encode())
+        kwargs["stdout"].flush()
+        return process
+
+    monkeypatch.setattr(server_module.subprocess, "Popen", popen)
+
+
+async def test_the_key_goes_to_the_port_the_child_announced_and_only_after_a_keyless_health_check(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, listener: Listener
+) -> None:
+    child = ScriptedProcess(pid=1234)
+    serve_on(monkeypatch, listener, child)
+    server = make_server(root, manifest, launcher=None)
+    try:
+        await server.start()
+        assert server.status == "ok"
+        assert [path for path, _ in listener.requests] == ["/health", "/v1/chat/completions"]
+        assert listener.requests[0][1] is None  # /health needs no key, so it is sent none
+        assert listener.requests[1][1] == f"Bearer {server.api_key}"
+        assert server.base_url == f"http://127.0.0.1:{listener.port}/v1"
+    finally:
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "announce",
+    [
+        None,  # the child never says where it listens
+        "srv  server_on_li: listening on http://0.0.0.0:{port}\n",
+        "srv  server_on_li: listening on http://192.0.2.1:{port}\n",
+        "srv  server_on_li: listening on http://127.0.0.1.evil.test:{port}\n",
+    ],
+    ids=["no line", "wildcard address", "another host", "lookalike host"],
+)
+async def test_nothing_is_sent_to_a_port_the_child_did_not_announce_on_loopback(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, listener: Listener, announce: str | None
+) -> None:
+    child = ScriptedProcess(pid=1234)
+    line = "" if announce is None else announce.format(port=listener.port)
+    serve_on(monkeypatch, listener, child, announce=line)
+    server = make_server(root, manifest, launcher=None, start_timeout_s=0.3)
+
+    await server.start()
+
+    assert server.status == "error"
+    assert "did not become ready" in server.detail
+    assert listener.requests == []  # not even a health check: the port is never guessed, so the key cannot reach it
+    assert child.killed
+    assert server.api_key is None
+
+
+async def test_a_child_that_exits_between_health_and_the_warm_up_never_reaches_ok(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, listener: Listener
+) -> None:
+    child = ScriptedProcess(pid=1234)
+    listener.after_health = lambda: child.die(5)
+    serve_on(monkeypatch, listener, child)
+    seen: list[str] = []
+    server = make_server(root, manifest, launcher=None, on_change=lambda s: seen.append(s.status))
+
+    await server.start()
+
+    assert server.status == "error"
+    assert "code 5" in server.detail
+    assert listener.requests == [("/health", None)]  # it was gone before the key could be sent
+    assert "ok" not in seen
+    assert server.api_key is None
+
+
+async def test_a_child_that_dies_right_after_answering_the_warm_up_never_reaches_ok(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, listener: Listener
+) -> None:
+    child = ScriptedProcess(pid=1234)
+    listener.after_chat = lambda: child.die(6)
+    serve_on(monkeypatch, listener, child)
+    seen: list[str] = []
+    server = make_server(root, manifest, launcher=None, on_change=lambda s: seen.append(s.status))
+
+    await server.start()
+
+    assert server.status == "error"
+    assert "code 6" in server.detail
+    assert "ok" not in seen
+    assert server.api_key is None
+    assert server.base_url is None
 
 
 # ------------------------------------------------------------ restart policy, no processes

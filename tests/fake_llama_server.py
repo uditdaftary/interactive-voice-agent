@@ -7,7 +7,7 @@ and reads the bearer key from `LLAMA_API_KEY`, as the real server does. It answe
 Environment switches, all optional:
     FAKE_LLAMA_EXIT_CODE       exit with this code at once, before listening
     FAKE_LLAMA_HEALTH_DELAY_S  answer /health with 503 for this many seconds after start
-    FAKE_LLAMA_CRASH_AFTER     exit with code 7 right after sending the Nth chat reply (the warm-up is the first)
+    FAKE_LLAMA_CRASH_AFTER     exit with code 7, a moment after sending the Nth chat reply (the warm-up is the first)
     FAKE_LLAMA_SPAWN_LOG       append one line to this file each time the script starts
     FAKE_LLAMA_REPLY           the text the chat reply carries (default "Fake answer.")
 """
@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -23,6 +24,12 @@ STARTED = time.monotonic()
 REPLY = os.environ.get("FAKE_LLAMA_REPLY", "Fake answer.")
 CRASH_AFTER = int(os.environ.get("FAKE_LLAMA_CRASH_AFTER", "0"))
 HEALTH_DELAY_S = float(os.environ.get("FAKE_LLAMA_HEALTH_DELAY_S", "0"))
+CRASH_DELAY_S = 0.3
+
+
+def _crash() -> None:
+    print("fake llama-server: crashing on purpose", flush=True)
+    os._exit(7)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -61,8 +68,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(reply).encode())
         self.server.replies += 1
         if CRASH_AFTER and self.server.replies >= CRASH_AFTER:
-            print("fake llama-server: crashing on purpose", flush=True)
-            os._exit(7)
+            # A moment later, not at once: the supervisor must see a server that answered its warm-up and was running.
+            threading.Timer(CRASH_DELAY_S, _crash).start()
 
     def log_message(self, format: str, *args: object) -> None:
         pass  # like the real server at its default verbosity, nothing about the request is logged
@@ -91,7 +98,7 @@ def main() -> int:
         return int(exit_code)
     print(f"fake llama-server: loaded {os.path.basename(arguments.model)}", flush=True)
     server = FakeServer((arguments.host, arguments.port), os.environ.get("LLAMA_API_KEY", ""))
-    print("fake llama-server: listening", flush=True)
+    print(f"fake llama-server: listening on http://{arguments.host}:{server.server_address[1]}", flush=True)
     server.serve_forever(poll_interval=0.05)
     return 0
 

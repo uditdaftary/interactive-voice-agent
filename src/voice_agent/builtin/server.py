@@ -16,7 +16,6 @@ import logging
 import os
 import re
 import secrets
-import socket
 import subprocess
 import tempfile
 import time
@@ -45,6 +44,8 @@ ServerStatus = Literal["loading", "ok", "missing", "error", "stopped"]
 
 HOST = "127.0.0.1"
 MISSING_DETAIL = "Built-in model not downloaded: run python -m voice_agent.builtin fetch"
+# llama-server prints this once it has bound its socket, with the port the operating system gave it for `--port 0`.
+_LISTENING = re.compile(r"listening on http://127\.0\.0\.1:(\d+)")
 HEALTH_POLL_S = 0.25
 WATCH_POLL_S = 0.5
 STOP_GRACE_S = 5.0
@@ -68,12 +69,6 @@ def _kill_leftovers() -> None:
 
 
 atexit.register(_kill_leftovers)
-
-
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind((HOST, 0))
-        return int(probe.getsockname()[1])
 
 
 class BuiltinServer:
@@ -174,7 +169,6 @@ class BuiltinServer:
             self._set("missing", MISSING_DETAIL)
             return False
 
-        port = _free_port()
         key = secrets.token_urlsafe(24)
         executable = self._launcher or [str(server_exe(backend, self._root, manifest))]
         command = [
@@ -185,7 +179,7 @@ class BuiltinServer:
             "--host",
             HOST,
             "--port",
-            str(port),
+            "0",  # the operating system picks it when the server binds: no port is ever free for anyone to take first
             "--no-webui",
             "-lv",  # info level: the server logs no prompt text at this level, and no environment value can raise it
             "3",
@@ -202,7 +196,7 @@ class BuiltinServer:
         _LIVE.add(process)
 
         try:
-            failure = await self._wait_until_answering(process, f"http://{HOST}:{port}", key)
+            failure, port = await self._wait_until_answering(process, key)
         except BaseException:
             self._reap(process)  # a cancel (provider switch, shutdown) or any failure: the child dies with it
             raise
@@ -217,35 +211,44 @@ class BuiltinServer:
         self._set("ok")
         return True
 
-    async def _wait_until_answering(self, process: subprocess.Popen[bytes], base: str, key: str) -> str | None:
-        """None once `/health` is 200 and a one-token request has been answered, else why it did not happen.
+    async def _wait_until_answering(self, process: subprocess.Popen[bytes], key: str) -> tuple[str | None, int]:
+        """(None, port) once the child has said which port it listens on, `/health` is 200 and a one-token request has
+        been answered; else (why not, 0).
 
-        Polls with sleeps and checks the clock itself, never `asyncio.wait_for`: on Python 3.11 that can swallow the
-        cancel that a provider switch or shutdown sends.
+        The port comes from the child's own log line, written after it bound a socket it asked the system to choose, so
+        there was never a moment when the port was free for another program to take. The key goes in the one-token
+        request and nowhere before it, and only while the child is still running. Polls with sleeps and checks the clock
+        itself, never `asyncio.wait_for`: on Python 3.11 that can swallow the cancel that a provider switch or shutdown
+        sends.
         """
         deadline = self._clock() + self._start_timeout_s
+        port: int | None = None
         # A short connect timeout: on Windows a refused connection to a port nothing listens on yet can take two seconds
         # to fail, which would hide both the moment the server starts listening and the moment the process exits.
         async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=0.3)) as client:
             while True:
                 if self._stopped:
-                    return "stopped"
+                    return "stopped", 0
                 if process.poll() is not None:
-                    return self._exit_detail(process.returncode)
+                    return self._exit_detail(process.returncode), 0
                 if self._clock() >= deadline:
-                    return f"The built-in server did not become ready within {self._start_timeout_s:g} s"
-                try:
-                    if (await client.get(f"{base}/health")).status_code == 200:
-                        break
-                except httpx.HTTPError as exc:
-                    logger.debug("built-in server not answering yet: %s", type(exc).__name__)
+                    return f"The built-in server did not become ready within {self._start_timeout_s:g} s", 0
+                port = port or self._announced_port()
+                if port is not None:
+                    try:
+                        if (await client.get(f"http://{HOST}:{port}/health")).status_code == 200:
+                            break
+                    except httpx.HTTPError as exc:
+                        logger.debug("built-in server not answering yet: %s", type(exc).__name__)
                 await asyncio.sleep(HEALTH_POLL_S)
+            if process.poll() is not None:
+                return self._exit_detail(process.returncode), 0
             # The first request after loading pays for what the load left undone (gpt-oss took 18 s), so it is sent now,
             # before the status says `ok`, and not by the first question.
             remaining = max(deadline - self._clock(), 1.0)
             try:
                 reply = await client.post(
-                    f"{base}/v1/chat/completions",
+                    f"http://{HOST}:{port}/v1/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
                     json={
                         "model": self.model_id,
@@ -257,11 +260,25 @@ class BuiltinServer:
                 )
             except httpx.HTTPError as exc:
                 if process.poll() is not None:
-                    return self._exit_detail(process.returncode)
-                return f"The built-in server did not answer its warm-up request ({type(exc).__name__})"
+                    return self._exit_detail(process.returncode), 0
+                return f"The built-in server did not answer its warm-up request ({type(exc).__name__})", 0
             if reply.status_code != 200:
-                return f"The built-in server refused its warm-up request (HTTP {reply.status_code})"
-        return None
+                return f"The built-in server refused its warm-up request (HTTP {reply.status_code})", 0
+            if process.poll() is not None:  # it answered and then died: never report `ok` for a process that is gone
+                return self._exit_detail(process.returncode), 0
+        return None, port or 0
+
+    def _announced_port(self) -> int | None:
+        """The port the child's log says it listens on, once it says so."""
+        if self._log_path is None:
+            return None
+        try:
+            text = self._log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            logger.debug("built-in server: could not read its log: %s", exc)
+            return None
+        found = _LISTENING.search(text)
+        return int(found.group(1)) if found else None
 
     # ------------------------------------------------------------------- watch
 
