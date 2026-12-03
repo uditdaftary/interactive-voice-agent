@@ -435,6 +435,29 @@ def test_a_file_with_the_zip_size_and_crc_but_other_bytes_is_not_adopted(tmp_pat
     assert unpacked_complete(dest, (archive,))
 
 
+def test_extracted_files_and_markers_are_synced_to_disk_before_the_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _zip_entry(tmp_path, {EXE_NAME: b"exe", "lib.dll": b"dll"})
+    synced: list[int] = []
+    synced_at_swap: list[int] = []
+    real_fsync = os.fsync
+    real_swap = fetch_module._swap_into_place
+
+    def counting_fsync(descriptor: int) -> None:
+        synced.append(descriptor)
+        real_fsync(descriptor)
+
+    def recording_swap(stage: Path, dest: Path) -> None:
+        synced_at_swap.append(len(synced))
+        real_swap(stage, dest)
+
+    monkeypatch.setattr(fetch_module.os, "fsync", counting_fsync)
+    monkeypatch.setattr(fetch_module, "_swap_into_place", recording_swap)
+    unpack((archive,), tmp_path, tmp_path / "server")
+    assert synced_at_swap == [3]  # two extracted files and one marker, all synced before the folder is renamed
+
+
 def test_a_half_unpacked_folder_is_rewritten_not_trusted(tmp_path: Path) -> None:
     blob = _zip_bytes({EXE_NAME: b"complete exe", "lib.dll": b"dll"})
     archive = _entry("s.zip", blob)

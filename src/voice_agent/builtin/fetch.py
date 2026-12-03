@@ -269,7 +269,10 @@ def _already_unpacked(archive: zipfile.ZipFile, dest: Path) -> bool:
 def _write_marker(directory: Path, archive: FileEntry, members: list[str]) -> None:
     marker = unpacked_marker(directory, archive)
     temporary = marker.with_name(marker.name + ".tmp")
-    temporary.write_text(marker_text(archive, members), encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as out:
+        out.write(marker_text(archive, members))
+        out.flush()
+        os.fsync(out.fileno())
     os.replace(temporary, marker)
 
 
@@ -283,6 +286,8 @@ def _extract(archive: zipfile.ZipFile, into: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         with archive.open(info) as source, target.open("wb") as out:
             shutil.copyfileobj(source, out, CHUNK_BYTES)
+            out.flush()
+            os.fsync(out.fileno())  # the marker must never outlive the bytes it vouches for, even across a power cut
 
 
 def _swap_into_place(stage: Path, dest: Path) -> None:
