@@ -5,16 +5,17 @@ from typing import List, Optional
 MAX_UTTERANCE_S = 30.0
 # Audio kept ahead of the detector's decision that speech began, so initial plosives are not clipped.
 PRE_ROLL_S = 1.0
-# A turn with less speech than this is a click or a cough, not something to transcribe.
+# A turn with less loud audio than this is a click or a cough, not something to transcribe. Only frames that were loud on
+# their own count: the detector's hangover keeps `is_speech` true for 6 frames after the last loud one.
 MIN_SPEECH_S = 0.15
 
 
 class SpeechTurnAccumulator:
     """Collects the audio of one spoken turn, from decisions the speech detector already made.
 
-    It judges nothing itself. Each chunk arrives with the detector's `is_speech` and, once the silence that ends a
-    turn has passed, its `turn_complete` (counted in frames by the detector, so the end of a turn does not depend on
-    how fast audio arrives). While not listening (`disarm`) it keeps only a rolling pre-roll, so nothing else
+    It judges nothing itself. Each chunk arrives with the detector's `is_speech`, whether the frame was `loud` on its
+    own, and, once the silence that ends a turn has passed, its `turn_complete` (counted in frames by the detector, so
+    the end of a turn does not depend on how fast audio arrives). While not listening (`disarm`) it keeps only a rolling pre-roll, so nothing else
     accumulates; `arm()` starts a listening turn. A new instance is armed, so standalone use needs no setup.
 
     A held turn (`end_on_silence=False`, push-to-talk) is everything since the press, loud or not, and ends only on
@@ -36,8 +37,9 @@ class SpeechTurnAccumulator:
         self._min_speech_samples = int(min_speech_s * sample_rate)
         self._speech_buffer: List[bytes] = []
         self._speech_bytes: int = 0
-        self._speech_samples: int = 0  # samples the detector called speech in the current turn
+        self._speech_samples: int = 0  # loud samples in the current turn: what MIN_SPEECH_S is measured against
         self._pre_roll_buffer: List[bytes] = []
+        self._pre_roll_loud: List[bool] = []  # whether each pre-roll chunk was loud; the run at its end is the onset
 
     def arm(self) -> None:
         """Start capturing a listening turn. Anything already buffered is kept."""
@@ -49,11 +51,22 @@ class SpeechTurnAccumulator:
             self._armed = False
             self.reset(preserve_pre_roll=True)
 
-    def _keep_pre_roll(self, chunk: bytes) -> None:
+    def _keep_pre_roll(self, chunk: bytes, loud: bool) -> None:
         self._pre_roll_buffer.append(chunk)
+        self._pre_roll_loud.append(loud)
         total = sum(len(c) for c in self._pre_roll_buffer)
         while total > self._pre_roll_limit_bytes and len(self._pre_roll_buffer) > 1:
             total -= len(self._pre_roll_buffer.pop(0))
+            self._pre_roll_loud.pop(0)
+
+    def _onset_samples(self) -> int:
+        """Loud samples at the end of the pre-roll: the frames that made the onset, before the turn began."""
+        samples = 0
+        for chunk, loud in zip(reversed(self._pre_roll_buffer), reversed(self._pre_roll_loud), strict=True):
+            if not loud:
+                break
+            samples += len(chunk) // 2
+        return samples
 
     def _append_to_speech(self, chunk: bytes) -> None:
         self._speech_buffer.append(chunk)
@@ -71,19 +84,23 @@ class SpeechTurnAccumulator:
         *,
         end_on_silence: bool = True,
         turn_complete: bool = False,
+        loud: Optional[bool] = None,
     ) -> Optional[bytes]:
         """Feed a 16-bit PCM chunk with the detector's decision. Returns the utterance when the turn ends.
 
         With `end_on_silence=False` a pause never ends the turn: a client that records until it says it is done
         (push-to-talk) owns the end, so a breath in the middle of a question must not cut it in half. The utterance
         cap still applies.
+
+        `loud` is whether this frame was loud on its own, without the detector's hangover; it defaults to `is_speech`.
         """
         if not pcm_chunk or len(pcm_chunk) < 2:
             return None
         chunk = pcm_chunk[: len(pcm_chunk) - (len(pcm_chunk) % 2)]  # a stray half sample is dropped
+        loud = is_speech if loud is None else loud
 
         if not self._armed:
-            self._keep_pre_roll(chunk)
+            self._keep_pre_roll(chunk, loud)
             return None
 
         if not end_on_silence:
@@ -92,21 +109,23 @@ class SpeechTurnAccumulator:
                 self._speech_buffer = []
                 self._speech_bytes = 0
                 self._pre_roll_buffer = []  # what came before the press is not the question
+                self._pre_roll_loud = []
             self._append_to_speech(chunk)
             return self._take_utterance() if self._speech_bytes >= self._max_utterance_bytes else None
 
         if not self.is_speaking:
             if not is_speech:
-                self._keep_pre_roll(chunk)
+                self._keep_pre_roll(chunk, loud)
                 return None
             self.is_speaking = True
             self._speech_buffer = list(self._pre_roll_buffer)
             self._speech_bytes = sum(len(c) for c in self._speech_buffer)
+            self._speech_samples = self._onset_samples()
             self._pre_roll_buffer = []
-            self._speech_samples = 0
+            self._pre_roll_loud = []
 
         self._append_to_speech(chunk)
-        if is_speech:
+        if loud:
             self._speech_samples += len(chunk) // 2
         if self._speech_bytes >= self._max_utterance_bytes:
             return self._take_utterance()
@@ -130,3 +149,4 @@ class SpeechTurnAccumulator:
         self._speech_samples = 0
         if not preserve_pre_roll:
             self._pre_roll_buffer = []
+            self._pre_roll_loud = []

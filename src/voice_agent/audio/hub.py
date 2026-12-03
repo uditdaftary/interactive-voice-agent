@@ -374,7 +374,11 @@ class AudioHub:
         if session.state == "LISTENING" and not session.turn_claimed:
             accumulator.arm()
             utterance = accumulator.feed(
-                pcm, is_speech, end_on_silence=not session.deadline_held, turn_complete=vad.is_turn_complete
+                pcm,
+                is_speech,
+                end_on_silence=not session.deadline_held,
+                turn_complete=vad.is_turn_complete,
+                loud=vad.frame_is_loud,
             )
             if is_speech:
                 session.extend_deadline()  # the user is talking: the wait must not end on them
@@ -384,7 +388,7 @@ class AudioHub:
             # Not listening (or the turn is already with the recognizer): only the pre-roll is kept, so initial
             # consonants are never lost and an hour of narration does not buffer an hour of microphone.
             accumulator.disarm()
-            accumulator.feed(pcm, is_speech)
+            accumulator.feed(pcm, is_speech, loud=vad.frame_is_loud)
 
     def _publish_level(self, is_speech: bool) -> None:
         """The HUD meter: the detector's own numbers, at most every `VAD_EVENT_INTERVAL_S`, to every tab."""

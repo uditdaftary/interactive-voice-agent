@@ -92,6 +92,8 @@ class VoiceActivityDetector:
         self._has_speech_occurred = False
         # The level of the frame `_step_frame` last judged, so a caller reads it instead of running the filter again.
         self.frame_dbfs = -120.0
+        # Whether that frame was loud on its own: `is_speech` also holds through the hangover and waits for the onset.
+        self.frame_is_loud = False
 
         # Acoustic Echo Suppression (AES) / Ducking state
         self._is_playback_active = False
@@ -156,6 +158,7 @@ class VoiceActivityDetector:
         self._silence_frames = 0
         self._has_speech_occurred = False
         self.frame_dbfs = -120.0
+        self.frame_is_loud = False
         self._is_playback_active = False
         self._reference_ducking_threshold = None
 
@@ -311,6 +314,7 @@ class VoiceActivityDetector:
         self.threshold_dbfs = effective_thresh
 
         is_frame_speech = frame_dbfs >= effective_thresh
+        self.frame_is_loud = is_frame_speech
 
         if is_frame_speech:
             self._consecutive_speech_frames += 1

@@ -182,3 +182,38 @@ def test_invalid_and_empty_chunks_are_ignored_and_a_half_sample_is_dropped() -> 
 
 def test_the_accumulator_is_exported_from_the_package() -> None:
     assert ExportedAccumulator is SpeechTurnAccumulator
+
+
+def test_the_minimum_counts_only_frames_that_were_loud_not_the_hangover() -> None:
+    """The detector keeps `is_speech` true for 6 frames after the last loud one; those are not speech."""
+    acc = SpeechTurnAccumulator()
+    acc.feed(SPEECH, True)  # the frame that started the turn
+    for _ in range(6):
+        acc.feed(SILENCE, True, loud=False)  # the hangover
+
+    assert acc.feed(SILENCE, False, turn_complete=True) is None  # 30 ms of loudness is a click
+
+
+def test_the_frames_that_made_the_onset_count_towards_the_minimum() -> None:
+    """The turn starts on the frame that completes the onset, but the loud frames before it were loud too."""
+    acc = SpeechTurnAccumulator()
+    acc.feed(SILENCE, False)
+    for _ in range(3):
+        acc.feed(SPEECH, False, loud=True)  # loud, but not yet an onset
+    acc.feed(SPEECH, True)  # the onset: the turn starts here
+    acc.feed(SPEECH, True)  # five loud frames in all: 150 ms
+
+    turn = acc.feed(SILENCE, False, turn_complete=True)
+
+    assert turn is not None and len(turn) == (1 + 3 + 1 + 1 + 1) * len(SILENCE)
+
+
+def test_loud_frames_that_were_not_next_to_the_onset_do_not_count() -> None:
+    acc = SpeechTurnAccumulator()
+    for _ in range(4):
+        acc.feed(SPEECH, False, loud=True)  # a knock: loud, never an onset
+    for _ in range(10):
+        acc.feed(SILENCE, False)
+    acc.feed(SPEECH, True)  # a click starts a turn
+
+    assert acc.feed(SILENCE, False, turn_complete=True) is None

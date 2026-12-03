@@ -731,3 +731,24 @@ async def test_a_stream_that_fails_to_start_is_released_and_reported() -> None:
     assert await hub.set_source("host") == "browser"
     assert streams[0].closed  # not left open
     assert "exclusive mode" in errors[0]
+
+
+async def test_a_60_ms_click_in_the_followup_window_is_not_a_turn(rig: Rig) -> None:
+    """The review's scenario: LISTENING, a knock on the desk that passes the onset, then quiet. Nothing is sent to the
+    recognizer."""
+    rig.manager.session.enter_listening("test")
+    await rig.send(pcm(0.0, 40))
+    await rig.send(pcm(SPEECH, 2, start_frame=40))  # 60 ms
+    await rig.send(pcm(0.0, 50))
+
+    assert rig.utterances == []
+    assert not rig.manager.accumulator.is_speaking
+
+
+async def test_a_short_word_is_still_a_turn(rig: Rig) -> None:
+    rig.manager.session.enter_listening("test")
+    await rig.send(pcm(0.0, 10))
+    await rig.send(pcm(SPEECH, 6, start_frame=10))  # 180 ms
+    await rig.send(pcm(0.0, 50))
+
+    assert len(rig.utterances) == 1

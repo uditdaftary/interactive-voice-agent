@@ -379,3 +379,22 @@ def test_a_lfilter_failure_falls_back_once_and_keeps_going(monkeypatch: pytest.M
 
     assert levels == pytest.approx(reference, abs=1e-3)
     assert len([r for r in caplog.records if "rejected a frame" in r.getMessage()]) == 1
+
+
+def test_a_frame_is_loud_on_its_own_and_the_hangover_is_not_loudness() -> None:
+    """`is_speech` holds for 6 frames after the last loud one; `frame_is_loud` is the frame's own decision."""
+    vad = server_vad()
+    loud = []
+    for i in range(6):
+        vad._step_frame(tone_at_rms(0.05, 300.0, start=i * FRAME))
+        loud.append(vad.frame_is_loud)
+    assert loud == [True] * 6 and vad.is_speech
+
+    for _ in range(6):
+        vad._step_frame(np.zeros(FRAME, dtype=np.float32))
+        assert vad.is_speech and not vad.frame_is_loud  # bridged, not loud
+
+    vad._step_frame(np.zeros(FRAME, dtype=np.float32))
+    assert not vad.is_speech
+    vad.reset()
+    assert not vad.frame_is_loud
