@@ -369,6 +369,18 @@ class ConnectionManager:
             if latency_ms > 0:
                 self._latency_ms = latency_ms
 
+    @staticmethod
+    def _require_event_loop(caller: str) -> None:
+        """Raise, before anything is changed, when `caller` runs on a thread that has no running event loop (such as
+        a PortAudio callback thread). A barge-in changes session state and starts tasks, which are loop-only; the
+        old failure was a race that showed up only under load. Skipped under `python -O`, so a release run pays
+        nothing for it."""
+        if __debug__:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                raise RuntimeError(f"{caller} must be called on the event loop, not from another thread") from None
+
     def announce_barge_in(
         self,
         flushed_samples: Optional[int] = None,
@@ -379,6 +391,7 @@ class ConnectionManager:
         invoke the registered pipeline callback. The state does not change here; a caller that moves the session
         makes the move after this, so clients see the event first. Call it on the event loop.
         """
+        self._require_event_loop("announce_barge_in")
         cb = None
         with self._lock:
             self._generation += 1
@@ -412,8 +425,9 @@ class ConnectionManager:
     ) -> BargeInEventMessage:
         """Trigger an instantaneous barge-in: announce it, drop a transcription that is still pending (the user is
         starting a newer turn, and the newest turn wins), and switch to LISTENING, which arms its deadline and stops
-        narration and any reply. Call it on the event loop.
+        narration and any reply. Call it on the event loop; off it, this raises (see `_require_event_loop`).
         """
+        self._require_event_loop("trigger_barge_in")
         event = self.announce_barge_in(flushed_samples, latency_ms)
         self.tasks.cancel("stt")
         self.session.enter_listening("barge_in")

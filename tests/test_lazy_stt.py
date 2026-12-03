@@ -19,7 +19,7 @@ from voice_agent.server.app import create_app, ensure_stt_engine
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.settings import Settings
 from voice_agent.stt.backends import Transcript
-from fakes import FakeStt, FakeWhisper
+from fakes import FakeStt, FakeWhisper, receive_event
 from speech_audio import speech_like_pcm
 
 # Not `from voice_agent.server import app`: the package re-exports the FastAPI instance under that name.
@@ -188,13 +188,13 @@ def test_websocket_voice_end_builds_stt_on_first_use(counting_stt: type[Counting
         ws.receive_json()  # handshake state_sync
         assert counting_stt.built == []
 
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         ws.receive_json()  # barge_in
         ws.receive_json()  # state_sync LISTENING
         ws.send_bytes(pcm)
         ws.send_json({"type": "voice_end"})
 
-        transcript = ws.receive_json()
+        transcript = receive_event(ws)
         assert transcript["type"] == "user_speech_transcript"
         assert transcript["transcript"] == "lazily built transcript"
 

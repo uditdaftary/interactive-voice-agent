@@ -32,6 +32,15 @@ def wait_until(condition: Callable[[], bool], timeout_s: float = 5.0, interval_s
     return condition()
 
 
+def receive_event(ws: Any) -> dict[str, Any]:
+    """The next JSON message from a test WebSocket, skipping `vad_event`: the server sends those, at most ten a second,
+    whenever it is hearing audio, so a test that sends audio cannot count on the next message being the one it wants."""
+    while True:
+        message: dict[str, Any] = ws.receive_json()
+        if message["type"] != "vad_event":
+            return message
+
+
 class FakeTts:
     """A synthesizer that records `(text, voice_id, cadence)` and makes 24 kHz int16 silence sized by word count.
 

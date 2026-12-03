@@ -376,7 +376,7 @@ async def test_the_reply_ends_in_an_open_followup_window_with_an_empty_pre_roll(
     manager.accumulator = acc
     chunk = (np.sin(np.arange(320) / 5) * 8000).astype(np.int16).tobytes()
     acc.disarm()
-    acc.feed(chunk)  # heard while narrating: it sits in the pre-roll
+    acc.feed(chunk, False)  # heard while narrating: it sits in the pre-roll
     manager.trigger_barge_in()
     assert acc._pre_roll_buffer  # a barge-in keeps it: the first word lives there
 

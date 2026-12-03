@@ -116,11 +116,11 @@ async def test_the_deadline_waits_while_the_stt_model_loads(monkeypatch: pytest.
 
     monkeypatch.setattr(websocket_module, "_ensure_stt_engine", slow_load)
     manager = quick_manager()
-    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE, silence_timeout_ms=60_000)
+    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE)
     manager.session.enter_listening("barge_in")
     manager.accumulator.arm()
     for _ in range(5):
-        manager.accumulator.feed(LOUD_20MS)
+        manager.accumulator.feed(LOUD_20MS, True)
 
     await handle_client_text_message('{"type": "voice_end"}', StubSocket(), manager)  # type: ignore[arg-type]
     await asyncio.sleep(0.09)  # three deadlines in, the model is still loading
@@ -347,6 +347,9 @@ async def test_a_voice_end_after_the_turn_is_over_is_answered_with_the_state(res
     client = StubSocket()
 
     await handle_client_text_message('{"type": "voice_end"}', client, manager, engine, FakeStt("never used"))  # type: ignore[arg-type]
+    task = manager.tasks.get("state_sync")  # the answer is sent from a task, behind the audio the hub still holds
+    assert task is not None
+    await asyncio.wait([task], timeout=5)
 
     assert [message["type"] for message in client.sent] == ["state_sync"]
     assert client.sent[0]["state"] == resting
@@ -438,12 +441,6 @@ def listening(message: dict[str, Any]) -> bool:
     return message["type"] == "state_sync" and message["state"] == "LISTENING"
 
 
-def short_silence_accumulator() -> SpeechTurnAccumulator:
-    return SpeechTurnAccumulator(
-        sample_rate=SAMPLE_RATE, energy_threshold=0.02, silence_timeout_ms=100, min_speech_duration_ms=100
-    )
-
-
 def test_a_pause_and_a_cadence_change_are_handled_while_a_recording_is_transcribed() -> None:
     manager = ConnectionManager()
     stt = GatedStt("what is arasaka")
@@ -453,7 +450,7 @@ def test_a_pause_and_a_cadence_change_are_handled_while_a_recording_is_transcrib
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         read_until(ws, listening)
         ws.send_bytes(tone(0.3))
         ws.send_json({"type": "voice_end"})
@@ -461,8 +458,7 @@ def test_a_pause_and_a_cadence_change_are_handled_while_a_recording_is_transcrib
 
         ws.send_json({"type": "set_cadence", "cadence": 1.5})
         read_until(ws, lambda m: m["type"] == "state_sync" and m["cadence"] == 1.5)
-        ws.send_json({"type": "playback_control", "action": "pause"})
-        read_until(ws, lambda m: m["type"] == "state_sync" and m["state"] == "PAUSED")
+        client.portal.call(manager.session.transition, "PAUSED", "test over")  # stops the deadline timer
 
         stt.release.set()
         assert wait_until(lambda: manager.tasks.get("stt") is None)
@@ -475,7 +471,6 @@ def test_silence_and_voice_end_for_one_turn_give_one_reply() -> None:
     manager = ConnectionManager()
     stt = GatedStt("what is arasaka")
     manager.stt_engine = stt
-    manager.accumulator = short_silence_accumulator()
     engine = MagicMock()
     app = create_app(connection_manager=manager, narration_engine=engine)
 
@@ -483,8 +478,8 @@ def test_silence_and_voice_end_for_one_turn_give_one_reply() -> None:
         ws.receive_json()
         client.portal.call(manager.trigger_barge_in)  # server-detected speech: silence can end this turn
         read_until(ws, listening)
-        ws.send_bytes(tone(0.2))
-        ws.send_bytes(silence(0.15))  # longer than the silence timeout: the turn ends
+        ws.send_bytes(tone(0.3))
+        ws.send_bytes(silence(1.5))  # longer than the detector's turn end (1.4 s): the turn ends
         assert stt.started.wait(5)
 
         ws.send_json({"type": "voice_end"})  # the client's own stop, for the same turn
@@ -502,14 +497,13 @@ def test_a_held_turn_records_across_a_pause_and_ends_on_voice_end() -> None:
     manager = ConnectionManager()
     stt = FakeStt("what is arasaka")
     manager.stt_engine = stt
-    manager.accumulator = short_silence_accumulator()
     engine = MagicMock()
     app = create_app(connection_manager=manager, narration_engine=engine)
-    first, gap, second = tone(0.2), silence(0.5), tone(0.2, 330.0)  # the gap is five times the silence timeout
+    first, gap, second = tone(0.3), silence(2.0), tone(0.3, 330.0)  # the gap is longer than the detector's turn end
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()
-        ws.send_json({"type": "barge_in_trigger"})  # push-to-talk: the turn is held
+        ws.send_json({"type": "voice_start"})  # push-to-talk: the turn is held
         read_until(ws, listening)
         ws.send_bytes(first)
         ws.send_bytes(gap)
@@ -527,17 +521,16 @@ def test_silence_ends_the_turn_again_after_the_hold_runs_out(monkeypatch: pytest
     manager = ConnectionManager()
     stt = FakeStt("what is arasaka")
     manager.stt_engine = stt
-    manager.accumulator = short_silence_accumulator()
     engine = MagicMock()
     app = create_app(connection_manager=manager, narration_engine=engine)
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         read_until(ws, listening)
         assert wait_until(lambda: not manager.session.deadline_held)  # the 30 s cap, shortened for the test
-        ws.send_bytes(tone(0.2))
-        ws.send_bytes(silence(0.15))  # no voice_end: the silence is the turn's end again
+        ws.send_bytes(tone(0.3))
+        ws.send_bytes(silence(1.5))  # no voice_end: the silence is the turn's end again
         assert wait_until(lambda: engine.ask.called)
 
     engine.ask.assert_called_once_with("what is arasaka")
@@ -551,10 +544,108 @@ def test_the_unrecognized_line_follows_an_empty_transcript() -> None:
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         read_until(ws, listening)
         ws.send_bytes(tone(0.3))
         ws.send_json({"type": "voice_end"})
         transcript = read_until(ws, lambda m: m["type"] == "user_speech_transcript")
         assert transcript["transcript"] == ""
         assert wait_until(lambda: "I didn't catch that." in tts.texts)
+
+
+# --- the server decides when you speak (hands-free) -------------------------------------------------------------------
+
+
+def rest_in(manager: ConnectionManager, state: str) -> None:
+    """Put the session in NARRATING or REPLYING by legal moves."""
+    for step in {"NARRATING": ["NARRATING"], "REPLYING": ["NARRATING", "REPLYING"]}[state]:
+        manager.session.transition(step, "test")
+
+
+@pytest.mark.parametrize("speaking_over", ["NARRATING", "REPLYING"])
+def test_speech_over_the_agent_barges_in_and_the_turn_is_answered_once(speaking_over: str) -> None:
+    """No message from the page starts this: the server hears the onset in the audio, stops the agent, keeps the
+    turn, and ends it on the silence, with one transcription and one reply."""
+    manager = ConnectionManager()
+    stt = FakeStt("what is arasaka")
+    manager.stt_engine = stt
+    engine = MagicMock()
+    app = create_app(connection_manager=manager, narration_engine=engine)
+    rest_in(manager, speaking_over)
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_bytes(tone(0.3))  # the user starts talking over the agent
+        read_until(ws, lambda m: m["type"] == "barge_in")
+        read_until(ws, listening)
+        ws.send_bytes(silence(1.5))  # and stops
+        assert wait_until(lambda: engine.ask.called)
+        ws.send_json({"type": "set_cadence", "cadence": 1.2})
+        read_until(ws, lambda m: m["type"] == "state_sync" and m["cadence"] == 1.2)  # nothing else is on its way
+
+    engine.ask.assert_called_once_with("what is arasaka")
+    assert len(stt.calls) == 1
+    assert manager.generation == 1  # one barge-in for one onset, however long the speech went on
+
+
+def test_speech_while_paused_is_not_a_turn() -> None:
+    manager = ConnectionManager()
+    engine = MagicMock()
+    app = create_app(connection_manager=manager, narration_engine=engine)
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_bytes(tone(0.3))
+        ws.send_bytes(silence(1.5))
+        ws.send_json({"type": "set_cadence", "cadence": 1.2})
+        read_until(ws, lambda m: m["type"] == "state_sync" and m["cadence"] == 1.2)
+
+    assert manager.state == "PAUSED" and manager.generation == 0
+    engine.ask.assert_not_called()
+
+
+def test_push_to_talk_during_narration_barges_in_and_holds_the_turn() -> None:
+    manager = ConnectionManager()
+    app = create_app(connection_manager=manager, narration_engine=MagicMock())
+    rest_in(manager, "NARRATING")
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "voice_start", "mode": "ptt"})
+        read_until(ws, lambda m: m["type"] == "barge_in")
+        read_until(ws, listening)
+
+        assert manager.session.deadline_held  # the server's silence detection is off for this turn
+        client.portal.call(manager.session.transition, "PAUSED", "test over")  # stops the deadline timer
+
+
+def test_the_old_barge_in_trigger_message_is_an_unknown_type() -> None:
+    manager = ConnectionManager()
+    app = create_app(connection_manager=manager, llm_client=FakeLLM(), tts=FakeTts(), search=FakeSearch())
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "barge_in_trigger"})
+        assert read_until(ws, lambda m: m["type"] == "error")["type"] == "error"
+
+    assert manager.state == "PAUSED" and manager.generation == 0
+
+
+def test_a_barge_in_from_outside_the_event_loop_raises_before_changing_anything() -> None:
+    manager = ConnectionManager()
+
+    with pytest.raises(RuntimeError, match="event loop"):
+        manager.trigger_barge_in()
+
+    assert manager.state == "PAUSED" and manager.generation == 0
+
+
+async def test_a_barge_in_from_another_thread_raises_before_changing_anything() -> None:
+    """The host microphone callback runs on PortAudio's thread: it must never reach this, and if it did it would fail
+    here, every time, and not once in a while under load."""
+    manager = ConnectionManager()
+
+    with pytest.raises(RuntimeError, match="event loop"):
+        await asyncio.to_thread(manager.trigger_barge_in)
+
+    assert manager.state == "PAUSED" and manager.generation == 0

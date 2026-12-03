@@ -11,7 +11,7 @@ from voice_agent.server.connection_manager import (
 )
 from voice_agent.server.schemas import (
     BargeInEventMessage,
-    BargeInTriggerMessage,
+    VoiceStartMessage,
     CursorUpdateMessage,
     PlaybackControlMessage,
     PromptEnvelopeMessage,
@@ -35,7 +35,7 @@ __all__ = [
     "websocket_router",
     "SelectVoiceMessage",
     "SetMicSourceMessage",
-    "BargeInTriggerMessage",
+    "VoiceStartMessage",
     "SetCadenceMessage",
     "PlaybackControlMessage",
     "StateSyncMessage",

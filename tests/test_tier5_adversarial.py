@@ -20,7 +20,7 @@ Comprehensive empirical test suite covering:
    - 100 rapid consecutive barge-in events executed within milliseconds.
    - Statistical latency verification of atomic drain (< 0.05ms law).
    - Mathematical consistency of generation fencing, playhead tracking, and buffer pointers.
-   - WebSocket barge_in_trigger flooding without deadlock.
+   - WebSocket voice_start flooding without deadlock.
 """
 
 import asyncio
@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from fakes import receive_event
 from voice_agent.audio.ring_buffer import AudioRingBuffer
 from voice_agent.server.app import create_app
 from voice_agent.server.connection_manager import ConnectionManager
@@ -304,8 +305,8 @@ def test_fuzzing_truncated_and_odd_binary_pcm_frames() -> None:
                 ws.send_bytes(frame)
 
             # Channel remains healthy
-            ws.send_json({"type": "barge_in_trigger"})
-            barge_resp = ws.receive_json()
+            ws.send_json({"type": "voice_start"})
+            barge_resp = receive_event(ws)  # the frames above were heard, so a vad_event may come first
             assert barge_resp["type"] == "barge_in"
 
 
@@ -482,7 +483,7 @@ def test_rapid_barge_in_cycling_100_iterations_sub_0_05ms_law() -> None:
 
 
 def test_rapid_barge_in_websocket_flooding() -> None:
-    """Stress test: Flood WebSocket with 100 consecutive barge_in_trigger messages.
+    """Stress test: Flood WebSocket with 100 consecutive voice_start messages.
 
     Verifies server processes all 100 triggers without deadlock, drops, or generation drift.
     """
@@ -495,7 +496,7 @@ def test_rapid_barge_in_websocket_flooding() -> None:
 
             start_t = time.perf_counter()
             for _ in range(100):
-                ws.send_json({"type": "barge_in_trigger"})
+                ws.send_json({"type": "voice_start"})
 
             # Read back the 100 barge_in events, in order. Only the first one changes the state, so the
             # session announces LISTENING exactly once, right after it.

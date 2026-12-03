@@ -11,8 +11,7 @@ from voice_agent.server.schemas import (
     VoiceEndMessage,
     parse_client_message,
 )
-from fakes import FakeStt
-from voice_agent.stt.accumulator import SpeechTurnAccumulator
+from fakes import FakeStt, receive_event
 
 
 # ============================================================================
@@ -88,7 +87,7 @@ def test_websocket_voice_end_triggers_stt_transcription_and_interruption() -> No
             assert init_msg["type"] == "state_sync"
 
             # 2. Trigger barge-in -> state switches to LISTENING
-            ws.send_json({"type": "barge_in_trigger"})
+            ws.send_json({"type": "voice_start"})
             _ = ws.receive_json()  # barge_in event
             state_msg = ws.receive_json()  # state_sync
             assert state_msg["state"] == "LISTENING"
@@ -102,7 +101,7 @@ def test_websocket_voice_end_triggers_stt_transcription_and_interruption() -> No
             ws.send_json({"type": "voice_end"})
 
             # 5. Expect UserSpeechTranscriptMessage broadcast
-            transcript_event = ws.receive_json()
+            transcript_event = receive_event(ws)
             assert transcript_event["type"] == "user_speech_transcript"
             assert transcript_event["transcript"] == "what is arasaka"
             assert transcript_event["is_final"] is True
@@ -113,16 +112,9 @@ def test_websocket_voice_end_triggers_stt_transcription_and_interruption() -> No
 
 
 def test_websocket_turn_accumulator_automatic_speech_segmentation() -> None:
-    """Test accumulator detecting conversational silence timeout and triggering STT automatically."""
+    """The server's speech detector ends the turn after the silence that follows speech, and starts the transcription."""
     manager = ConnectionManager()
     manager.stt_engine = FakeStt("query via auto pause")
-    # Low silence timeout for fast test execution
-    manager.accumulator = SpeechTurnAccumulator(
-        sample_rate=16000,
-        energy_threshold=0.02,
-        silence_timeout_ms=100,
-        min_speech_duration_ms=100,
-    )
 
     mock_engine = MagicMock()
 
@@ -138,17 +130,17 @@ def test_websocket_turn_accumulator_automatic_speech_segmentation() -> None:
             _ = ws.receive_json()  # barge_in
             _ = ws.receive_json()  # state_sync
 
-            # Send 200ms speech audio (3200 samples @ 16kHz)
-            t = np.linspace(0, 0.2, 3200, endpoint=False)
+            # Send 300ms speech audio (4800 samples @ 16kHz)
+            t = np.linspace(0, 0.3, 4800, endpoint=False)
             speech_chunk = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
             ws.send_bytes(speech_chunk)
 
-            # Send 150ms silence chunk (2400 samples @ 16kHz) to exceed 100ms silence timeout
-            silence_chunk = np.zeros(2400, dtype=np.int16).tobytes()
+            # Send 1.5 s of silence (24000 samples @ 16kHz): past the detector's 1.4 s turn end
+            silence_chunk = np.zeros(24000, dtype=np.int16).tobytes()
             ws.send_bytes(silence_chunk)
 
             # Receive automatically broadcasted transcript
-            transcript_event = ws.receive_json()
+            transcript_event = receive_event(ws)
             assert transcript_event["type"] == "user_speech_transcript"
             assert transcript_event["transcript"] == "query via auto pause"
             assert transcript_event["is_final"] is True
@@ -180,14 +172,12 @@ def test_websocket_binary_pcm_ignored_when_not_listening() -> None:
 
             # Send harmless action to verify connection is alive
             ws.send_json({"type": "set_cadence", "cadence": 1.2})
-            late_stop = ws.receive_json()  # the voice_end is answered with where the session is
-            assert late_stop["type"] == "state_sync" and late_stop["state"] == "PAUSED"
-            # Were that answer lost, this would be the cadence snapshot, which is also PAUSED, and the next receive
-            # would block for ever instead of failing.
-            assert late_stop["cadence"] != 1.2
-            resp = ws.receive_json()
-            assert resp["type"] == "state_sync"
-            assert resp["cadence"] == 1.2
+            # The voice_end is answered with where the session is, after the audio before it has been handled; the
+            # cadence change is answered at once. Either may come first, and both are state_sync.
+            answers = [receive_event(ws), receive_event(ws)]
+            assert [(m["type"], m["state"]) for m in answers] == [("state_sync", "PAUSED")] * 2
+            # Were the voice_end answer lost, the second receive would block for ever instead of failing.
+            assert sorted(m["cadence"] == 1.2 for m in answers) == [False, True]
 
             # The engine should NOT have been asked anything
             mock_engine.ask.assert_not_called()

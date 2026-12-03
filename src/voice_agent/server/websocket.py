@@ -21,7 +21,6 @@ from voice_agent.stt.backends import STT_UNAVAILABLE, Transcript, stt_status
 from voice_agent.stt.speech_judge import SAMPLE_RATE
 from voice_agent.server.schemas import (
     MAX_QUERY_CHARS,
-    BargeInTriggerMessage,
     PlaybackControlMessage,
     PlaybackDoneMessage,
     QueryInterruptionMessage,
@@ -32,6 +31,7 @@ from voice_agent.server.schemas import (
     InvalidClientMessage,
     UserSpeechTranscriptMessage,
     VoiceEndMessage,
+    VoiceStartMessage,
     parse_client_message,
 )
 
@@ -207,13 +207,11 @@ async def handle_client_text_message(
         await manager.switch_mic_source(msg.source)
         await manager.broadcast_state()
 
-    elif isinstance(msg, BargeInTriggerMessage):
-        if not _owns_microphone(manager, websocket, "barge_in_trigger"):
+    elif isinstance(msg, VoiceStartMessage):
+        if not _owns_microphone(manager, websocket, "voice_start"):
             return
-        # Narration stops at once. The client records until it sends voice_end, and quiet speech never registers
-        # with the server, so the deadline waits for that message, but no longer than one utterance can last.
-        manager.trigger_barge_in()
-        manager.session.hold_deadline(MAX_UTTERANCE_S)
+        # In order with the audio sent before it, so the recording starts at the press and not before.
+        _in_audio_order(manager, lambda: _start_held_turn(manager))
 
     elif isinstance(msg, SetCadenceMessage):
         manager.set_cadence(msg.cadence)
@@ -269,17 +267,41 @@ async def handle_client_text_message(
     elif isinstance(msg, VoiceEndMessage):
         if not _owns_microphone(manager, websocket, "voice_end"):
             return
-        # The client is done recording, so the hold ends. The turn ends here, on Stop; the normal deadline only runs
-        # if Stop never comes and the hold's cap passes.
-        manager.session.release_deadline_hold()
-        if manager.state not in LISTENING_STATES:
-            # The turn ended before the client's Stop (silence, a typed question, a navigation). The client is waiting
-            # on a state change that already happened, so tell it where the session is now.
-            await manager.send_state_sync(websocket)
-        elif not manager.session.turn_claimed:
-            acc = getattr(manager, "accumulator", None)
-            utterance = acc.flush() if acc is not None else None
-            submit_turn(websocket.app, manager, engine, stt_engine, utterance, _preview_text(engine, msg.fallback_query))
+        preview = _preview_text(engine, msg.fallback_query)
+        # In order with the audio sent before it: the tail of the last word is still on its way through the hub's queue.
+        _in_audio_order(manager, lambda: _end_held_turn(websocket, manager, engine, stt_engine, preview))
+
+
+def _in_audio_order(manager: ConnectionManager, action: Callable[[], None]) -> None:
+    """Run `action` after every microphone chunk the hub was handed before this call; at once when there is no hub."""
+    hub = manager.hub
+    if hub is None:
+        action()
+    else:
+        hub.run_in_order(action)
+
+
+def _start_held_turn(manager: ConnectionManager) -> None:
+    """Push-to-talk pressed: stop whatever is speaking, record from now on, and let only the client end the turn. The
+    server's silence detection is switched off for it (the hold), up to one utterance's length."""
+    manager.trigger_barge_in()
+    manager.clear_audio_turn()  # the turn is everything since the press: not the pre-roll, not what came before
+    manager.session.hold_deadline(MAX_UTTERANCE_S)
+
+
+def _end_held_turn(
+    websocket: WebSocket, manager: ConnectionManager, engine: Optional[Any], stt_engine: Optional[Any], preview: str
+) -> None:
+    """The client is done recording, so the hold ends and the turn ends here, on its Stop; the normal deadline only
+    runs if Stop never comes and the hold's cap passes."""
+    manager.session.release_deadline_hold()
+    if manager.state not in LISTENING_STATES:
+        # The turn ended before the client's Stop (silence, a typed question, a navigation). The client is waiting on a
+        # state change that already happened, so tell it where the session is now.
+        manager.tasks.spawn(manager.send_state_sync(websocket), "state_sync")
+    elif not manager.session.turn_claimed:
+        utterance = manager.accumulator.flush()
+        submit_turn(websocket.app, manager, engine, stt_engine, utterance, preview)
 
 
 async def _handle_frame(
@@ -294,7 +316,7 @@ async def _handle_frame(
     if raw_msg.get("text") is not None:
         await handle_client_text_message(raw_msg["text"], websocket, manager, engine, stt_engine)
 
-    # Binary frame (24kHz / 16kHz 16-bit PCM from browser mic)
+    # Binary frame (16 kHz 16-bit PCM from the browser microphone)
     elif raw_msg.get("bytes") is not None:
         # The first tab to send audio owns the microphone and keeps it; a later tab's frames are dropped.
         if not manager.claim_ownership(websocket, explicit=False):
@@ -302,24 +324,10 @@ async def _handle_frame(
             return
         pcm_data = raw_msg["bytes"]
         manager.on_audio_frame(pcm_data)
-        acc = getattr(manager, "accumulator", None)
-        if acc is not None:
-            session = manager.session
-            if manager.state in LISTENING_STATES and not session.turn_claimed:
-                acc.arm()
-                # A held turn (push-to-talk) ends on the client's voice_end, not on a pause in the speech.
-                utterance = acc.feed(pcm_data, end_on_silence=not session.deadline_held)
-                if acc.is_speaking:
-                    session.extend_deadline()  # the user is talking: the wait must not end on them
-                if utterance:
-                    submit_turn(websocket.app, manager, engine, stt_engine, utterance, None)
-            else:
-                # Disarmed, the accumulator only refreshes its pre-roll (so initial consonants are never lost):
-                # an hour of narration must not buffer an hour of microphone. The session's state listener already
-                # dropped any half-built turn when LISTENING ended; disarming here also covers an accumulator that
-                # was created (armed) while the session was not listening, and a turn already handed to the recognizer.
-                acc.disarm()
-                acc.feed(pcm_data)
+        hub = manager.hub
+        if hub is not None:
+            # From here the hub's consumer decides everything: speech, barge-in, the end of the turn.
+            hub.feed_browser(pcm_data)
 
 
 @router.websocket("/ws")

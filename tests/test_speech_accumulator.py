@@ -1,262 +1,184 @@
+"""SpeechTurnAccumulator: it keeps what the speech detector says is a turn, and judges nothing itself."""
+
 import numpy as np
+
+from voice_agent.stt import SpeechTurnAccumulator as ExportedAccumulator
 from voice_agent.stt.accumulator import SpeechTurnAccumulator
 
+RATE = 16000
+FRAME = 480  # 30 ms
 
-def test_speech_turn_accumulator_buffering():
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=500)
-    # Feed silence (100ms: 1600 samples = 3200 bytes)
-    silence = np.zeros(1600, dtype=np.int16).tobytes()
-    turn = acc.feed(silence)
-    assert turn is None
+
+def pcm(frames: int, amplitude: int = 8000) -> bytes:
+    n = np.arange(frames * FRAME)
+    return (np.sin(2 * np.pi * 440 * n / RATE) * amplitude).astype(np.int16).tobytes()
+
+
+SPEECH = pcm(1)
+QUIET = pcm(1, 5)
+SILENCE = bytes(FRAME * 2)
+
+
+def feed_speech(acc: SpeechTurnAccumulator, frames: int, **kwargs) -> bytes | None:
+    turn = None
+    for _ in range(frames):
+        turn = acc.feed(SPEECH, True, **kwargs) or turn
+    return turn
+
+
+def test_silence_keeps_only_the_pre_roll_and_is_not_a_turn() -> None:
+    acc = SpeechTurnAccumulator()
+    assert acc.feed(SILENCE, False) is None
     assert not acc.is_speaking
-
-    # Feed loud audio (simulated speech: 500ms, 8000 samples)
-    t = np.linspace(0, 0.5, 8000, endpoint=False)
-    loud = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    turn = acc.feed(loud)
-    assert acc.is_speaking
-    assert turn is None
-
-    # Feed silence exceeding silence_timeout_ms (600ms: 9600 samples)
-    silence_600ms = np.zeros(9600, dtype=np.int16).tobytes()
-    turn = acc.feed(silence_600ms)
-    # Should trigger turn complete
-    assert turn is not None
-    assert len(turn) > 0
-    assert not acc.is_speaking
+    assert len(acc._pre_roll_buffer) == 1
 
 
-def test_speech_turn_accumulator_silence_below_threshold():
-    acc = SpeechTurnAccumulator(sample_rate=16000, energy_threshold=0.04)
-    # Low energy noise below threshold (peak ~ 200, RMS ~ 0.004)
-    noise = np.random.randint(-200, 200, 1600, dtype=np.int16).tobytes()
-    turn = acc.feed(noise)
-    assert turn is None
-    assert not acc.is_speaking
-
-
-def test_speech_turn_accumulator_flush():
-    acc = SpeechTurnAccumulator(sample_rate=16000)
-    t = np.linspace(0, 0.5, 8000, endpoint=False)
-    loud = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud)
-    assert acc.is_speaking
-
-    flushed = acc.flush()
-    assert flushed is not None
-    assert len(flushed) == len(loud)
-    assert not acc.is_speaking
-
-    # Subsequent flush returns None
-    assert acc.flush() is None
-
-
-def test_speech_turn_accumulator_reset():
-    acc = SpeechTurnAccumulator(sample_rate=16000)
-    t = np.linspace(0, 0.5, 8000, endpoint=False)
-    loud = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud)
-    assert acc.is_speaking
-
-    acc.reset()
-    assert not acc.is_speaking
-    assert acc.flush() is None
-
-
-def test_speech_turn_accumulator_ignores_brief_noise():
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=500, min_speech_duration_ms=400)
-    # Feed brief click/noise of 100ms (< 400ms)
-    t = np.linspace(0, 0.1, 1600, endpoint=False)
-    noise_burst = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    turn = acc.feed(noise_burst)
-    assert turn is None
-    assert acc.is_speaking
-
-    # Feed silence exceeding timeout
-    silence_600ms = np.zeros(9600, dtype=np.int16).tobytes()
-    turn = acc.feed(silence_600ms)
-    # Discarded because speech duration (100ms) < min_speech_duration_ms (400ms)
-    assert turn is None
-    assert not acc.is_speaking
-
-
-def test_speech_turn_accumulator_inter_word_pause():
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=500, min_speech_duration_ms=300)
-    # Word 1: 200ms
-    t1 = np.linspace(0, 0.2, 3200, endpoint=False)
-    loud1 = (np.sin(2 * np.pi * 440 * t1) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud1)
-    assert acc.is_speaking
-
-    # Short pause: 150ms (< 500ms timeout)
-    short_silence = np.zeros(2400, dtype=np.int16).tobytes()
-    turn = acc.feed(short_silence)
-    assert turn is None
-    assert acc.is_speaking
-
-    # Word 2: 200ms
-    t2 = np.linspace(0, 0.2, 3200, endpoint=False)
-    loud2 = (np.sin(2 * np.pi * 440 * t2) * 16000).astype(np.int16).tobytes()
-    turn = acc.feed(loud2)
-    assert turn is None
-    assert acc.is_speaking
-
-    # Final silence exceeding timeout (600ms > 500ms)
-    final_silence = np.zeros(9600, dtype=np.int16).tobytes()
-    turn = acc.feed(final_silence)
-    assert turn is not None
-    assert not acc.is_speaking
-    # Contains all chunks: loud1 + short_silence + loud2 + final_silence
-    expected_len = len(loud1) + len(short_silence) + len(loud2) + len(final_silence)
-    assert len(turn) == expected_len
-
-
-def test_speech_turn_accumulator_invalid_and_empty_chunks():
-    acc = SpeechTurnAccumulator(sample_rate=16000)
-    assert acc.feed(b"") is None
-    assert acc.feed(b"\x00") is None
-    assert not acc.is_speaking
-
-
-def test_speech_turn_accumulator_export():
-    from voice_agent.stt import SpeechTurnAccumulator as ExportedAccumulator
-    assert ExportedAccumulator is SpeechTurnAccumulator
-
-
-def test_speech_turn_accumulator_monotonic_silence_timeout():
-    import time
-    # Low silence timeout for fast test execution (60ms)
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=60, min_speech_duration_ms=50)
-    # Feed 100ms loud speech
-    t = np.linspace(0, 0.1, 1600, endpoint=False)
-    loud = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    turn = acc.feed(loud)
-    assert turn is None
-    assert acc.is_speaking
-
-    # Sleep for 100ms to let monotonic clock elapse beyond 60ms timeout (robust against Windows timer quantum)
-    time.sleep(0.10)
-
-    # Feed a very short silence chunk (10ms: 160 samples), which alone is < 60ms audio duration
-    short_silence = np.zeros(160, dtype=np.int16).tobytes()
-    turn = acc.feed(short_silence)
-    # Monotonic elapsed time should trigger utterance completion
-    assert turn is not None
-    assert not acc.is_speaking
-
-
-def test_speech_turn_accumulator_handles_48khz_without_premature_cutoff():
-    # Default silence timeout is 1400ms
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=1400, min_speech_duration_ms=100)
-
-    # Feed 200ms of loud speech at 48kHz (9600 samples)
-    t = np.linspace(0, 0.2, 9600, endpoint=False)
-    loud_48k = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud_48k)
-    assert acc.is_speaking
-
-    # Simulate 469ms of silence arriving in 48kHz chunks (2048 samples = 4096 bytes per chunk)
-    # 22512 samples at 16kHz would be 1407ms, which caused premature cut-off in Issue #16.
-    # But wall-clock time has NOT reached 1400ms.
-    chunk_48k_silence = np.zeros(2048, dtype=np.int16).tobytes()
-    for _ in range(11):
-        turn = acc.feed(chunk_48k_silence)
-        # Must NOT cut off prematurely at 469ms
-        assert turn is None
-        assert acc.is_speaking
-
-
-def test_speech_turn_accumulator_low_energy_speech_tolerance():
-    acc = SpeechTurnAccumulator(sample_rate=16000, energy_threshold=0.015)
-    # Start speech turn with loud chunk (RMS ~ 0.35)
-    t = np.linspace(0, 0.1, 1600, endpoint=False)
-    loud = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud)
-    assert acc.is_speaking
-
-    # Feed lower energy speech (e.g. quiet syllable / phoneme: RMS ~ 0.012, below 0.015 but above low-energy tolerance)
-    # Amplitude ~ 400 corresponds to RMS ~ 400 / (sqrt(2)*32768) ~ 0.0086
-    # Let amplitude be 520 -> RMS ~ 0.0112
-    quiet = (np.sin(2 * np.pi * 440 * t) * 520).astype(np.int16).tobytes()
-    turn = acc.feed(quiet)
-    assert turn is None
-    # Must remain speaking due to hysteresis tolerance for active speech turns
-    assert acc.is_speaking
-
-
-def test_speech_turn_accumulator_quiet_speech_session_buffering_and_flush():
-    """Verify that quiet speech below threshold is retained in session buffer and returned on flush."""
-    acc = SpeechTurnAccumulator(sample_rate=16000, energy_threshold=0.02)
-    # Feed 300ms of quiet speech (amplitude ~ 200, RMS ~ 0.004 < 0.02)
-    t = np.linspace(0, 0.3, 4800, endpoint=False)
-    quiet_pcm = (np.sin(2 * np.pi * 440 * t) * 200).astype(np.int16).tobytes()
-
-    # Feed in 3 chunks of 1600 bytes
-    for i in range(0, len(quiet_pcm), 1600):
-        turn = acc.feed(quiet_pcm[i:i+1600])
-        assert turn is None
-
-    # is_speaking was not triggered due to low RMS
-    assert not acc.is_speaking
-
-    # Manual flush from client (e.g. STOP & TRANSCRIBE) MUST return the complete quiet audio
-    flushed = acc.flush()
-    assert flushed is not None
-    assert len(flushed) == len(quiet_pcm)
-    assert acc.flush() is None
-
-
-def test_speech_turn_accumulator_extended_preroll_captures_plosives():
-    """Verify up to 25 pre-roll chunks are captured and prepended when speech starts."""
-    acc = SpeechTurnAccumulator(sample_rate=16000)
-    # Feed 10 chunks of ambient background (160 samples each = 320 bytes)
-    ambient_chunk = np.zeros(160, dtype=np.int16).tobytes()
+def test_a_speech_decision_starts_the_turn_with_the_pre_roll_in_front() -> None:
+    acc = SpeechTurnAccumulator()
     for _ in range(10):
-        acc.feed(ambient_chunk)
+        acc.feed(SILENCE, False)
 
+    acc.feed(SPEECH, True)
+
+    assert acc.is_speaking
+    assert len(acc._speech_buffer) == 11  # the ten remembered frames and the one that started the turn
+    assert acc._pre_roll_buffer == []
+
+
+def test_the_pre_roll_is_one_second_and_no_more() -> None:
+    acc = SpeechTurnAccumulator()
+    for _ in range(100):
+        acc.feed(SILENCE, False)
+
+    kept = sum(len(chunk) for chunk in acc._pre_roll_buffer)
+    assert 32000 - len(SILENCE) < kept <= 32000  # 1,000 ms at 16 kHz, 16-bit, in whole frames
+
+
+def test_the_turn_ends_when_the_detector_says_so_and_holds_every_chunk() -> None:
+    acc = SpeechTurnAccumulator()
+    acc.feed(SILENCE, False)
+    feed_speech(acc, 10)
+    for _ in range(46):
+        assert acc.feed(SILENCE, False) is None
+    assert acc.is_speaking
+
+    turn = acc.feed(SILENCE, False, turn_complete=True)
+
+    assert turn is not None and len(turn) == (1 + 10 + 47) * len(SILENCE)
     assert not acc.is_speaking
-    assert len(acc._pre_roll_buffer) == 10
-
-    # Feed loud speech onset
-    t = np.linspace(0, 0.1, 1600, endpoint=False)
-    loud = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud)
-
-    assert acc.is_speaking
-    # Pre-roll chunks should have been moved into _speech_buffer plus the loud chunk
-    expected_chunks = 10 + 1
-    assert len(acc._speech_buffer) == expected_chunks
 
 
-def test_end_on_silence_false_keeps_recording_across_a_long_pause():
-    """A held turn ends only when the client says so: a pause longer than the silence timeout is not the end."""
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=500)
-    first = (np.sin(2 * np.pi * 440 * np.linspace(0, 0.3, 4800, endpoint=False)) * 16000).astype(np.int16).tobytes()
-    gap = np.zeros(16000, dtype=np.int16).tobytes()  # one second of silence, twice the timeout
-    second = (np.sin(2 * np.pi * 330 * np.linspace(0, 0.3, 4800, endpoint=False)) * 16000).astype(np.int16).tobytes()
-
-    assert acc.feed(first, end_on_silence=False) is None
-    assert acc.feed(gap, end_on_silence=False) is None
-    assert acc.is_speaking
-    assert acc.feed(second, end_on_silence=False) is None
-
-    assert acc.flush() == first + gap + second  # both halves, and the gap between them
+def test_the_end_of_a_turn_does_not_depend_on_the_clock() -> None:
+    """Fed as fast as a loop can, a recording still ends where the detector says: nothing here reads a clock."""
+    acc = SpeechTurnAccumulator()
+    feed_speech(acc, 10)
+    assert acc.feed(SILENCE, False) is None  # no time has passed, and none is needed
+    assert acc.feed(SILENCE, False, turn_complete=True) is not None
 
 
-def test_end_on_silence_defaults_to_true():
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=500)
-    loud = (np.sin(2 * np.pi * 440 * np.linspace(0, 0.3, 4800, endpoint=False)) * 16000).astype(np.int16).tobytes()
-    acc.feed(loud)
+def test_a_pause_inside_a_turn_is_kept_in_it() -> None:
+    acc = SpeechTurnAccumulator()
+    feed_speech(acc, 8)
+    for _ in range(20):
+        acc.feed(SILENCE, False)
+    feed_speech(acc, 8)
 
-    assert acc.feed(np.zeros(16000, dtype=np.int16).tobytes()) is not None
+    turn = acc.feed(SILENCE, False, turn_complete=True)
+
+    assert turn is not None and len(turn) == (8 + 20 + 8 + 1) * len(SPEECH)
 
 
-def test_end_on_silence_false_still_cuts_at_the_utterance_cap():
-    acc = SpeechTurnAccumulator(sample_rate=16000, silence_timeout_ms=500)
-    loud = (np.sin(2 * np.pi * 440 * np.linspace(0, 1.0, 16000, endpoint=False)) * 16000).astype(np.int16).tobytes()
+def test_a_click_shorter_than_the_minimum_is_dropped() -> None:
+    acc = SpeechTurnAccumulator()
+    feed_speech(acc, 3)  # 90 ms of speech, under the 150 ms minimum
+
+    assert acc.feed(SILENCE, False, turn_complete=True) is None
+    assert not acc.is_speaking
+
+
+def test_the_minimum_counts_speech_not_silence() -> None:
+    acc = SpeechTurnAccumulator()
+    feed_speech(acc, 3)
+    for _ in range(40):
+        acc.feed(SILENCE, False)
+
+    assert acc.feed(SILENCE, False, turn_complete=True) is None  # a long tail of silence does not make a click a turn
+
+
+def test_a_held_turn_records_everything_since_the_press_and_survives_a_long_pause() -> None:
+    acc = SpeechTurnAccumulator()
+    acc.feed(SILENCE, False)  # before the press: not part of it
+    for chunk in (SPEECH, SILENCE * 60, SPEECH):
+        assert acc.feed(chunk, chunk is SPEECH, end_on_silence=False, turn_complete=True) is None  # not even a complete turn ends it
+
+    assert acc.flush() == SPEECH + SILENCE * 60 + SPEECH
+    assert not acc.is_speaking
+
+
+def test_a_held_turn_from_a_quiet_microphone_is_still_returned_whole() -> None:
+    acc = SpeechTurnAccumulator()
+    for _ in range(100):
+        assert acc.feed(QUIET, False, end_on_silence=False) is None  # the detector never called any of it speech
+
+    flushed = acc.flush()
+    assert flushed is not None and len(flushed) == 100 * len(QUIET)
+
+
+def test_a_held_turn_is_still_cut_at_the_utterance_cap() -> None:
+    acc = SpeechTurnAccumulator()
     cut = None
-    for _ in range(31):  # 31 s of speech: the 30 s cap still applies under a hold
-        cut = acc.feed(loud, end_on_silence=False) or cut
+    for _ in range(int(31 / 0.03)):
+        cut = acc.feed(QUIET, False, end_on_silence=False) or cut
 
     assert cut is not None
+    assert 30 * RATE * 2 <= len(cut) < 30 * RATE * 2 + len(QUIET)  # cut on the first chunk that reaches the cap
 
+
+def test_flush_returns_the_turn_so_far_and_then_nothing() -> None:
+    acc = SpeechTurnAccumulator()
+    feed_speech(acc, 5)
+
+    flushed = acc.flush()
+
+    assert flushed == SPEECH * 5
+    assert not acc.is_speaking
+    assert acc.flush() is None
+
+
+def test_flush_with_no_turn_returns_nothing_and_never_the_pre_roll() -> None:
+    acc = SpeechTurnAccumulator()
+    for _ in range(5):
+        acc.feed(SILENCE, False)
+
+    assert acc.flush() is None  # the pre-roll is the lead-in to a turn, not a turn
+
+
+def test_reset_drops_the_turn_and_optionally_the_pre_roll() -> None:
+    acc = SpeechTurnAccumulator()
+    for _ in range(4):
+        acc.feed(SILENCE, False)
+    feed_speech(acc, 2)
+
+    acc.reset(preserve_pre_roll=True)
+    assert not acc.is_speaking and acc.flush() is None
+
+    for _ in range(4):
+        acc.feed(SILENCE, False)
+    acc.reset(preserve_pre_roll=True)
+    assert len(acc._pre_roll_buffer) == 4
+    acc.reset()
+    assert acc._pre_roll_buffer == []
+
+
+def test_invalid_and_empty_chunks_are_ignored_and_a_half_sample_is_dropped() -> None:
+    acc = SpeechTurnAccumulator()
+    assert acc.feed(b"", True) is None
+    assert acc.feed(b"\x00", True) is None
+    assert not acc.is_speaking
+
+    acc.feed(SPEECH + b"\x07", True)
+    assert acc.flush() == SPEECH
+
+
+def test_the_accumulator_is_exported_from_the_package() -> None:
+    assert ExportedAccumulator is SpeechTurnAccumulator

@@ -54,12 +54,43 @@ REMOVED = [
     "reconnectInterval",
     # Assigned to when the server's document arrives: a const makes that throw, and the catch hid it.
     "const STORY_PARAGRAPHS",
+    # The page's own speech detection: the server decides when a turn starts and ends, from the audio the page streams.
+    "handsFreeDetectionEnabled",
+    "_clientVoiceDetected",
+    "_clientSilenceStart",
+    "rms > 0.013",
+    "rms > 0.005",
+    "AUTO-VOICE VAD",
+    # The old push-to-talk message: the server answers `voice_start`.
+    "barge_in_trigger",
 ]
 
 
 @pytest.mark.parametrize("text", REMOVED)
 def test_hud_has_no_simulation_second_server_or_invented_number(text: str) -> None:
     assert text not in HUD_SOURCE
+
+
+def microphone_handler() -> str:
+    start = HUD_SOURCE.index("this.micProcessor.onaudioprocess")
+    return HUD_SOURCE[start : HUD_SOURCE.index("source.connect(this.micProcessor)", start)]
+
+
+def test_the_microphone_handler_sends_audio_and_decides_nothing() -> None:
+    handler = microphone_handler()
+    for detector in ("sqrt", "rms", "threshold", "silence", "triggerBargeIn", "startDirectVoiceBargeIn", "stopDirectVoiceBargeIn"):
+        assert detector not in handler, f"the microphone handler contains {detector!r}: the server decides, not the page"
+    assert "this.send(pcm16.buffer)" in handler
+
+
+def test_the_page_streams_the_microphone_only_when_hands_free_is_on_or_speak_is_held() -> None:
+    assert "!micShouldStream()" in microphone_handler()
+    assert re.search(r"function micShouldStream\(\) \{\s*return handsFreeEnabled \|\| isVoiceListening;", HUD_SOURCE)
+
+
+def test_speak_sends_voice_start_and_the_page_shows_a_host_microphone_that_would_not_open() -> None:
+    assert "{ type: 'voice_start', mode: 'ptt' }" in HUD_SOURCE
+    assert "case 'mic_error':" in HUD_SOURCE
 
 
 def test_hud_audio_banner_says_what_to_do_in_plain_words() -> None:

@@ -107,10 +107,12 @@ class SetMicSourceMessage(BaseProtocolMessage):
     )
 
 
-class BargeInTriggerMessage(BaseProtocolMessage):
-    """Client request to trigger an instantaneous barge-in interruption."""
+class VoiceStartMessage(BaseProtocolMessage):
+    """The owner pressed push-to-talk. It acts as a barge-in, holds the turn open through pauses, and the turn ends on
+    the `voice_end` that follows. A hands-free turn has no start message: the server hears it begin."""
 
-    type: Literal["barge_in_trigger"] = "barge_in_trigger"
+    type: Literal["voice_start"] = "voice_start"
+    mode: Literal["ptt"] = Field(default="ptt", description="The only mode a client starts a turn in")
 
 
 class SetCadenceMessage(BaseProtocolMessage):
@@ -224,7 +226,7 @@ class TextDocumentRequest(BaseModel):
 ClientMessage = Union[
     SelectVoiceMessage,
     SetMicSourceMessage,
-    BargeInTriggerMessage,
+    VoiceStartMessage,
     SetCadenceMessage,
     PlaybackControlMessage,
     QueryInterruptionMessage,
@@ -547,8 +549,8 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
             source = payload.get("source") or payload.get("mic_source") or "browser"
             return SetMicSourceMessage.model_validate({"source": source})
 
-        if msg_type in ("barge_in_trigger", "barge_in", "bargeintrigger"):
-            return BargeInTriggerMessage()
+        if msg_type in ("voice_start", "voicestart"):
+            return VoiceStartMessage.model_validate({"mode": payload.get("mode", "ptt")})
 
         if msg_type in ("set_cadence", "setcadence"):
             return SetCadenceMessage.model_validate({"cadence": payload.get("cadence", 1.0)})

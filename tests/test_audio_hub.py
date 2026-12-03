@@ -341,6 +341,20 @@ async def test_a_new_epoch_drops_what_was_queued_before_it(rig: Rig) -> None:
     assert rig.state == "LISTENING"
 
 
+async def test_a_change_of_owner_ends_the_old_owners_audio(rig: Rig) -> None:
+    rig.manager.attach_hub(rig.hub)
+    first, second = RecordingSocket(), RecordingSocket()
+    await rig.manager.connect(first)  # type: ignore[arg-type]
+    await rig.manager.connect(second)  # type: ignore[arg-type]
+    rig.manager.session.transition("NARRATING", "test")
+
+    rig.hub.feed_browser(pcm(SPEECH, 6))  # the first tab's speech, not yet processed
+    rig.manager.claim_ownership(second, explicit=True)  # type: ignore[arg-type]
+    await rig.hub.idle()
+
+    assert rig.state == "NARRATING"  # the new owner did not hear it
+
+
 # --- the meter -----------------------------------------------------------------------------------------------------
 
 

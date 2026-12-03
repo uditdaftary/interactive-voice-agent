@@ -110,18 +110,18 @@ async def test_state_property_follows_the_session() -> None:
 
 async def test_leaving_listening_disarms_the_accumulator() -> None:
     manager = ConnectionManager()
-    acc = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE, silence_timeout_ms=60_000)
+    acc = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE)
     manager.accumulator = acc
     manager.session.transition("LISTENING", "test")
     acc.arm()
     for _ in range(10):
-        acc.feed(LOUD_20MS)
+        acc.feed(LOUD_20MS, True)
     assert acc.is_speaking
 
     manager.session.transition("REPLYING", "question")
 
     assert not acc.is_speaking
-    assert sum(len(chunk) for chunk in acc._session_buffer) == 0
+    assert acc._speech_buffer == []
 
 
 # --- pausing ------------------------------------------------------------------------------------------------------
@@ -258,7 +258,7 @@ def test_barge_in_from_paused_returns_to_paused() -> None:
 
 def test_speaking_extends_deadline() -> None:
     manager = ConnectionManager()
-    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE, silence_timeout_ms=60_000)
+    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE)
     deadline_s = 0.15
     app = create_app(
         connection_manager=manager,
@@ -432,7 +432,7 @@ def test_quiet_push_to_talk_is_answered_after_the_deadline_would_have_run_out() 
     """Speech below the server's threshold never extends the deadline; the client's voice_end ends the turn."""
     deadline_s = 0.1
     manager = ConnectionManager()
-    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE, silence_timeout_ms=60_000)
+    manager.accumulator = SpeechTurnAccumulator(sample_rate=SAMPLE_RATE)
     manager.stt_engine = FakeStt("what is arasaka")
     quiet = (np.sin(2 * np.pi * 440 * np.arange(320) / SAMPLE_RATE) * 60).astype(np.int16).tobytes()  # RMS ~0.0013
     engine = MagicMock()
@@ -441,7 +441,7 @@ def test_quiet_push_to_talk_is_answered_after_the_deadline_would_have_run_out() 
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         read_until_state(ws, "LISTENING")
         started = time.monotonic()
         while time.monotonic() - started < deadline_s * 2.5:
@@ -470,7 +470,7 @@ def test_a_barge_in_without_voice_end_still_times_out_after_the_cap(monkeypatch:
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.receive_json()
-        ws.send_json({"type": "barge_in_trigger"})
+        ws.send_json({"type": "voice_start"})
         read_until_state(ws, "LISTENING")
         read_until_state(ws, "PAUSED")  # cap, then the normal deadline
 

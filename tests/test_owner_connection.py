@@ -146,10 +146,10 @@ async def test_a_tab_that_does_not_own_the_microphone_cannot_start_or_end_the_tu
     manager = ConnectionManager()
     owner, other = await tabs(manager, 2)
 
-    await say(manager, other, {"type": "barge_in_trigger"})
+    await say(manager, other, {"type": "voice_start"})
     assert manager.state == "PAUSED"  # not LISTENING: the other tab's Speak did nothing
 
-    await say(manager, owner, {"type": "barge_in_trigger"})
+    await say(manager, owner, {"type": "voice_start"})
     assert manager.state == "LISTENING" and manager.session.deadline_held
     await say(manager, other, {"type": "voice_end"})
     assert manager.session.deadline_held  # the owner's push-to-talk is still going; the other tab cannot end it
@@ -163,13 +163,13 @@ async def test_each_dropped_connection_is_logged_once(caplog: pytest.LogCaptureF
     _owner, other = await tabs(manager, 2)
 
     with caplog.at_level(logging.INFO, logger="voice_agent.server.connection_manager"):
-        for message in ({"type": "barge_in_trigger"}, {"type": "voice_end"}, {"type": "barge_in_trigger"}):
+        for message in ({"type": "voice_start"}, {"type": "voice_end"}, {"type": "voice_start"}):
             await say(manager, other, message)
         manager.ignore_from_non_owner(other, "microphone audio")  # type: ignore[arg-type]
 
     lines = [record for record in caplog.records if "not the microphone owner" in record.getMessage()]
     assert len(lines) == 1
-    assert "barge_in_trigger" in lines[0].getMessage()
+    assert "voice_start" in lines[0].getMessage()
 
 
 async def test_a_tab_that_does_not_own_the_microphone_can_still_ask_pause_and_choose() -> None:
@@ -219,10 +219,10 @@ async def test_a_push_to_talk_hold_ends_with_the_tab_that_made_it() -> None:
     manager = ConnectionManager(session=SessionState(listen_deadline_s=0.05, followup_window_s=0.05))
     manager.accumulator = SpeechTurnAccumulator(sample_rate=16000)
     owner, _other = await tabs(manager, 2)
-    await say(manager, owner, {"type": "barge_in_trigger"})
+    await say(manager, owner, {"type": "voice_start"})
     manager.accumulator.arm()
     for _ in range(5):
-        manager.accumulator.feed(LOUD)
+        manager.accumulator.feed(LOUD, True, end_on_silence=False)
     assert manager.state == "LISTENING" and manager.session.deadline_held
 
     manager.disconnect(owner)  # type: ignore[arg-type]
