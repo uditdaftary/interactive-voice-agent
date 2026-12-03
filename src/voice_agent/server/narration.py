@@ -136,7 +136,7 @@ class NarrationEngine:
         self.manager = connection_manager
         self.settings = settings if settings is not None else load_settings()
         # The chain follows the settings this engine was given, not whatever the environment holds when it is first used.
-        self.tts: Synthesizer = tts if tts is not None else build_tts(self.settings.tts_primary)
+        self.tts: Synthesizer = tts if tts is not None else build_tts(self.settings.tts_primary, self.settings.tts_fallbacks)
         self.search: SearchFn = search if search is not None else search_web
         if llm_client is not None:
             self.llm = llm_client

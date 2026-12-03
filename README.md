@@ -19,7 +19,7 @@ Audiobook-style readers are one-way. If you want to ask "who is that character?"
 - **Voice interruption**: the browser streams 16 kHz PCM over WebSocket. An energy-based turn accumulator keeps about one second of pre-roll so the first consonant is not clipped, ends a turn after a silence timeout, and caps a turn at 30 seconds. A barge-in bumps a generation counter, moves the session to `LISTENING`, resets the partial turn and tells the browser to stop playback.
 - **Speech recognition**: faster-whisper on CPU (`tiny.en`) by default, or Moonshine Tiny in a local worker process (`VOICE_AGENT_STT_BACKEND=moonshine`), behind one backend protocol. A speech judge withholds output for audio that is too quiet or does not look like speech.
 - **Question answering**: BM25 passage retrieval over the loaded document with a boost for passages near the cursor, optional DuckDuckGo search grounding, and prompt sanitising. Answers come from a model behind an OpenAI-compatible endpoint, Ollama by default. If no model is reachable, the app reads the closest passage aloud instead.
-- **Speech synthesis**: Edge neural voices with per-character pitch and rate profiles. If the primary backend fails, the chain tries the others in order, `edge` then `pyttsx3`. Pocket TTS is primary-only (`VOICE_AGENT_TTS_PRIMARY=pocket`).
+- **Speech synthesis**: Edge neural voices with per-character pitch and rate profiles. If the primary backend fails, the chain tries the fallbacks in order: `edge` then `pyttsx3` by default, set by `VOICE_AGENT_TTS_FALLBACKS`. Pocket TTS is primary-only (`VOICE_AGENT_TTS_PRIMARY=pocket`).
 - **Local web UI**: a single-page dashboard served by the same FastAPI process, with live transcript, cursor, voice roster and telemetry over one WebSocket.
 - **Local-server safety**: loopback Host allowlist, same-origin checks on HTTP and WebSocket, JSON content-type enforcement, and validated request bodies.
 - **Audio building blocks with tests**: a thread-safe ring buffer whose drain applies a 2 ms fade and rejects stale writes by generation, a 30 ms-frame voice activity detector with DC blocking and an adaptive noise floor, a four-state barge-in state machine (`AgentStateMachine`), and a microphone bridge that can read the host microphone through `sounddevice`. The terminal demo uses the ring buffer and the state machine; the voice activity detector and the microphone bridge are used by the tests only. The web server uses none of the four (see limitations).
@@ -70,7 +70,7 @@ Open `http://localhost:8000/`. The server starts with a built-in excerpt titled 
 
 ## What needs internet
 
-- **Edge TTS** (`edge-tts`): the default primary voice (`VOICE_AGENT_TTS_PRIMARY=edge`). It is also the second backend in the chain, tried when `pyttsx3` or `pocket` fails as primary. No setting removes it from the chain.
+- **Edge TTS** (`edge-tts`): the default primary voice (`VOICE_AGENT_TTS_PRIMARY=edge`). It is in the default fallback chain, tried when `pyttsx3` or `pocket` fails as primary. Listing fallbacks in `VOICE_AGENT_TTS_FALLBACKS` without `edge` removes it (see the configuration table).
 - **Web search** (DuckDuckGo, `ddgs`): turned off with `VOICE_AGENT_WEB_SEARCH=false`.
 - **Web Speech preview**: audio goes to the browser's speech service (Chrome uses Google's). Off unless `VOICE_AGENT_WEB_SPEECH_PREVIEW=true`.
 - **faster-whisper model download**: `tiny.en` is loaded by name, so it is fetched on first use unless it is already in the Hugging Face cache. The app has no setting for a local model path. Moonshine (`VOICE_AGENT_STT_BACKEND=moonshine`) runs from local files instead.
@@ -79,7 +79,7 @@ Open `http://localhost:8000/`. The server starts with a built-in excerpt titled 
 
 ## What works offline
 
-- **pyttsx3**: `VOICE_AGENT_TTS_PRIMARY=pyttsx3`. Local SAPI5 on Windows, and eSpeak on Linux (see below). If it fails, the chain falls back to Edge TTS, which needs the network.
+- **pyttsx3, with no network fallback**: `VOICE_AGENT_TTS_PRIMARY=pyttsx3` and `VOICE_AGENT_TTS_FALLBACKS=` (empty). Local SAPI5 on Windows, and eSpeak on Linux (see below). With the fallbacks empty, a pyttsx3 failure leaves that sentence without audio, and Edge TTS, which needs the network, is never tried. The default fallbacks would try Edge TTS.
 - **Whisper from the cache**: the default STT once `tiny.en` is downloaded.
 - **Moonshine Tiny with its model files**: `VOICE_AGENT_STT_BACKEND=moonshine` and the model folder in `VOICE_AGENT_MOONSHINE_MODEL_DIR`.
 - **A local OpenAI-compatible server** on this machine, Ollama by default, or any server that speaks the same API: `VOICE_AGENT_LLM_BASE_URL` and `VOICE_AGENT_LLM_MODEL`.
@@ -170,7 +170,8 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_BUILTIN_START_TIMEOUT_S` | `180` | With `builtin`: seconds to wait for the server to load the model and answer a first request |
 | `VOICE_AGENT_WEB_SEARCH` | `true` | Ground answers with DuckDuckGo results; `0`, `false` or `no` turns it off |
 | `VOICE_AGENT_STT_INITIAL_PROMPT` | empty | Names or terms that bias Whisper decoding |
-| `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`. If the primary fails, the chain tries `edge` then `pyttsx3`, skipping the primary. Pocket is never a fallback |
+| `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`: the backend tried first |
+| `VOICE_AGENT_TTS_FALLBACKS` | `edge,pyttsx3` | Comma list of `edge`, `pyttsx3` or `pocket`, tried in order after the primary; a name equal to the primary is skipped. Empty means no fallbacks, so a failing primary gives no audio. For offline use: `VOICE_AGENT_TTS_PRIMARY=pyttsx3` with `VOICE_AGENT_TTS_FALLBACKS=` |
 | `VOICE_AGENT_STT_BACKEND` | `whisper` | `whisper` or `moonshine`; the backend the server transcribes with |
 | `VOICE_AGENT_MOONSHINE_MODEL_DIR` | `models/stt/moonshine-tiny-en-int8` | Folder with the Moonshine model files |
 | `VOICE_AGENT_BARGE_IN_LISTEN_S` | `8.0` | Seconds the app waits for you after an interruption before it goes back to what it was doing; extended while you speak. After a click on Speak, the turn ends when you click Stop; only if Stop never comes does the wait start, after 30 seconds |

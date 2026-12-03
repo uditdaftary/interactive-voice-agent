@@ -95,6 +95,52 @@ def test_tts_primary_rejects_unknown_names_at_load(bad: str) -> None:
         load_settings({"VOICE_AGENT_TTS_PRIMARY": bad})
 
 
+def test_default_fallbacks_keep_the_chain_as_it_was() -> None:
+    assert load_settings({}).tts_fallbacks == ("edge", "pyttsx3")
+    settings = load_settings({"VOICE_AGENT_TTS_PRIMARY": "pyttsx3"})
+    assert [backend.name for backend in build_tts(settings.tts_primary, settings.tts_fallbacks).backends] == ["pyttsx3", "edge"]
+
+
+def test_empty_fallbacks_give_the_primary_alone() -> None:
+    settings = load_settings({"VOICE_AGENT_TTS_PRIMARY": "pyttsx3", "VOICE_AGENT_TTS_FALLBACKS": ""})
+
+    assert settings.tts_fallbacks == ()
+    assert [backend.name for backend in build_tts(settings.tts_primary, settings.tts_fallbacks).backends] == ["pyttsx3"]
+
+
+async def test_a_failing_primary_alone_gives_no_audio() -> None:
+    chain = ChainedTts([FakeBackend("pyttsx3", error=OSError("no SAPI"))])
+
+    assert await chain.synthesize("hello there", "david-martinez", 1.0) is None
+    assert chain.status == "unavailable"
+
+
+def test_custom_fallback_order_follows_the_setting() -> None:
+    settings = load_settings({"VOICE_AGENT_TTS_PRIMARY": "pocket", "VOICE_AGENT_TTS_FALLBACKS": " PyTTSx3 , edge"})
+
+    assert settings.tts_fallbacks == ("pyttsx3", "edge")
+    assert [backend.name for backend in build_tts(settings.tts_primary, settings.tts_fallbacks).backends] == [
+        "pocket",
+        "pyttsx3",
+        "edge",
+    ]
+
+
+def test_a_fallback_equal_to_the_primary_or_repeated_is_tried_once() -> None:
+    assert [backend.name for backend in build_tts("edge", ("edge", "pyttsx3", "pyttsx3")).backends] == ["edge", "pyttsx3"]
+
+
+@pytest.mark.parametrize("bad", ["espeak", "edge,espeak", "pocket,nope"])
+def test_tts_fallbacks_rejects_unknown_names_at_load(bad: str) -> None:
+    with pytest.raises(ValueError, match="VOICE_AGENT_TTS_FALLBACKS"):
+        load_settings({"VOICE_AGENT_TTS_FALLBACKS": bad})
+
+
+def test_build_tts_rejects_an_unknown_fallback() -> None:
+    with pytest.raises(ValueError, match="espeak"):
+        build_tts("edge", ("espeak",))
+
+
 class FakeCommunicate:
     """Stands in for edge_tts.Communicate: one audio chunk between two word boundaries, at 0 s and 0.5 s."""
 

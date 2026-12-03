@@ -15,7 +15,7 @@ from typing import Literal, cast
 
 from voice_agent.builtin.manifest import DEFAULT_MODEL, load_manifest
 from voice_agent.stt.backends import STT_BACKEND_NAMES
-from voice_agent.tts.backends import TTS_BACKEND_NAMES
+from voice_agent.tts.backends import DEFAULT_TTS_FALLBACKS, TTS_BACKEND_NAMES
 
 # The shape of a provider name, for `/api/config`, the WebSocket and `VOICE_AGENT_LLM_PROVIDER` alike. `builtin` (the
 # supervised llama.cpp server) and `none` (no model) are provider names like any other.
@@ -56,7 +56,7 @@ class Settings:
     # STT: Whisper's initial prompt, which biases decoding toward names the user cares about. Empty means none.
     stt_initial_prompt: str = ""
 
-    # TTS: the backend tried first; the other one is the fallback. "edge", "pyttsx3", or the optional "pocket".
+    # TTS: the backend tried first. "edge", "pyttsx3", or the optional "pocket".
     tts_primary: str = "edge"
 
     # STT: "whisper" (default) or the optional "moonshine" worker, and where its model files are.
@@ -85,6 +85,8 @@ class Settings:
     builtin_model: str = DEFAULT_MODEL
     builtin_backend: BuiltinBackend = "auto"
     builtin_start_timeout_s: float = 180.0
+    # TTS: the backends tried, in order, after the primary. Empty means the primary alone.
+    tts_fallbacks: tuple[str, ...] = DEFAULT_TTS_FALLBACKS
 
 
 def _provider_name(raw: str | None, default: str) -> str:
@@ -105,6 +107,17 @@ def _one_of(env_name: str, raw: str | None, default: str, names: tuple[str, ...]
     if name not in names:
         raise ValueError(f"{env_name} must be one of {', '.join(names)}; got {raw!r}")
     return name
+
+
+def _tts_fallbacks(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    """A comma list of TTS backend names. Blank entries are dropped, so an empty value means no fallbacks."""
+    if raw is None:
+        return default
+    names = tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    for name in names:
+        if name not in TTS_BACKEND_NAMES:
+            raise ValueError(f"VOICE_AGENT_TTS_FALLBACKS must be a comma list of {', '.join(TTS_BACKEND_NAMES)}; got {raw!r}")
+    return names
 
 
 def _positive_seconds(raw: str | None, default: float, variable: str) -> float:
@@ -144,6 +157,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         web_search_enabled=_env_bool(source.get("VOICE_AGENT_WEB_SEARCH"), defaults.web_search_enabled),
         stt_initial_prompt=source.get("VOICE_AGENT_STT_INITIAL_PROMPT", defaults.stt_initial_prompt),
         tts_primary=_one_of("VOICE_AGENT_TTS_PRIMARY", source.get("VOICE_AGENT_TTS_PRIMARY"), defaults.tts_primary, TTS_BACKEND_NAMES),
+        tts_fallbacks=_tts_fallbacks(source.get("VOICE_AGENT_TTS_FALLBACKS"), defaults.tts_fallbacks),
         stt_backend=_one_of("VOICE_AGENT_STT_BACKEND", source.get("VOICE_AGENT_STT_BACKEND"), defaults.stt_backend, STT_BACKEND_NAMES),
         moonshine_model_dir=source.get("VOICE_AGENT_MOONSHINE_MODEL_DIR", defaults.moonshine_model_dir),
         barge_in_listen_s=_positive_seconds(
