@@ -26,7 +26,7 @@ VAD_FRAME_SAMPLES = VAD_SAMPLE_RATE * VAD_FRAME_MS // 1000  # 480: what the host
 class VoiceActivityDetector:
     """Voice Activity Detector evaluating strictly 30ms frames with adaptive noise floor,
 
-    DC blocking, multi-frame onset persistence, decoupled hangover bridging, and acoustic ducking.
+    DC blocking, multi-frame onset persistence, and decoupled hangover bridging.
     """
 
     def __init__(
@@ -41,7 +41,6 @@ class VoiceActivityDetector:
         min_noise_floor_dbfs: float = -90.0,
         max_noise_floor_dbfs: float = -20.0,
         initial_noise_floor_dbfs: float = -60.0,
-        ducking_attenuation_db: float = 14.0,
         high_pass_cutoff_hz: float = 80.0,
         high_pass_r: float = 0.968,
     ):
@@ -56,7 +55,6 @@ class VoiceActivityDetector:
         self.min_noise_floor_dbfs = float(min_noise_floor_dbfs)
         self.max_noise_floor_dbfs = float(max_noise_floor_dbfs)
         self.initial_noise_floor_dbfs = float(initial_noise_floor_dbfs)
-        self.ducking_attenuation_db = float(ducking_attenuation_db)
         self.high_pass_cutoff_hz = float(high_pass_cutoff_hz)
         self.high_pass_r = float(high_pass_r)
 
@@ -96,10 +94,6 @@ class VoiceActivityDetector:
         # Whether that frame was loud on its own: `is_speech` also holds through the hangover and waits for the onset.
         self.frame_is_loud = False
 
-        # Acoustic Echo Suppression (AES) / Ducking state
-        self._is_playback_active = False
-        self._reference_ducking_threshold: Optional[float] = None
-
         # Per-frame fallbacks: each is logged once per instance.
         self._unconvertible_input_logged = False
         self._lfilter_fallback_logged = False
@@ -114,32 +108,6 @@ class VoiceActivityDetector:
             onset_frames=settings.vad_onset_frames,
             turn_completion_frames=max(1, round(settings.vad_turn_end_ms / VAD_FRAME_MS)),
         )
-
-    @property
-    def is_playback_active(self) -> bool:
-        """Indicates whether speaker playback is currently active."""
-        return self._is_playback_active
-
-    @property
-    def playback_active(self) -> bool:
-        """Alias for is_playback_active."""
-        return self._is_playback_active
-
-    def set_playback_active(
-        self, active: bool, reference_signal: Optional[np.ndarray] = None
-    ) -> None:
-        """Set acoustic echo suppression state.
-
-        Elevates threshold to prevent microphone self-triggering during agent speech.
-        """
-        self._is_playback_active = bool(active)
-        if active and reference_signal is not None and len(reference_signal) > 0:
-            ref_dbfs = self.compute_dbfs(reference_signal)
-            # Estimated acoustic leakage with -12 dB coupling loss
-            leakage_est = ref_dbfs - 12.0
-            self._reference_ducking_threshold = leakage_est + self.ducking_attenuation_db
-        else:
-            self._reference_ducking_threshold = None
 
     def reset(self, preserve_noise_floor: bool = False) -> None:
         """Reset internal FIFO, DSP filter state, and speech detection counters.
@@ -160,8 +128,6 @@ class VoiceActivityDetector:
         self._has_speech_occurred = False
         self.frame_dbfs = -120.0
         self.frame_is_loud = False
-        self._is_playback_active = False
-        self._reference_ducking_threshold = None
 
     def _sanitize_audio(self, chunk: Any) -> np.ndarray:
         """Validate, sanitize, downmix to mono, and normalize input audio to float32 [-1.0, 1.0]."""
@@ -303,15 +269,7 @@ class VoiceActivityDetector:
         # Clamp base speech threshold
         base_thresh = float(np.clip(base_thresh, -60.0, -15.0))
 
-        # Apply acoustic echo suppression / ducking if playback is active
-        if self._is_playback_active:
-            if self._reference_ducking_threshold is not None:
-                effective_thresh = max(base_thresh, self._reference_ducking_threshold)
-            else:
-                effective_thresh = base_thresh + self.ducking_attenuation_db
-        else:
-            effective_thresh = base_thresh
-
+        effective_thresh = base_thresh
         self.threshold_dbfs = effective_thresh
 
         is_frame_speech = frame_dbfs >= effective_thresh

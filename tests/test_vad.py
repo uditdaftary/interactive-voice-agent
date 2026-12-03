@@ -195,39 +195,6 @@ def test_input_validation():
     res = any(vad.process_frame(stereo_tone) for _ in range(3))
     assert res == True
 
-def test_acoustic_echo_suppression():
-    """Verify ducking/masking threshold elevation during playback prevents self-interruption."""
-    vad = VoiceActivityDetector(sample_rate=16000, frame_duration_ms=30, ducking_attenuation_db=15.0)
-    
-    # Prime noise floor
-    silence = np.zeros(480, dtype=np.float32)
-    for _ in range(5):
-        vad.process_frame(silence)
-        
-    t = np.linspace(0, 0.030, 480, endpoint=False)
-    # Moderate amplitude speaker leakage audio (-35 dBFS approx)
-    leakage = (np.sin(2 * np.pi * 400 * t) * 0.02).astype(np.float32)
-    
-    # During active playback, ducking is applied
-    vad.set_playback_active(True)
-    assert vad.is_playback_active == True
-    
-    # Leakage should be suppressed by ducked threshold
-    for _ in range(5):
-        assert vad.process_frame(leakage) == False
-    assert vad.is_speech == False
-    
-    # Loud human voice (-10 dBFS, amplitude 0.4) barge-in over speaker playback
-    loud_human = (np.sin(2 * np.pi * 200 * t) * 0.4).astype(np.float32)
-    # 2 frames of loud human voice should overcome ducked threshold and trigger speech
-    vad.process_frame(loud_human)
-    assert vad.process_frame(loud_human) == True
-    assert vad.is_speech == True
-    
-    # Deactivate playback
-    vad.set_playback_active(False)
-    assert vad.is_playback_active == False
-
 def test_adaptive_noise_floor():
     """Verify dual-rate EMA adapts ambient noise floor between -90 and -20 dBFS."""
     vad = VoiceActivityDetector(
