@@ -191,7 +191,7 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_WEB_SPEECH_PREVIEW` | `false` | Show the browser's Web Speech preview and let it answer a turn the server heard nothing in. Chrome sends that audio to Google, so it needs internet; only `1`, `true`, `yes` or `on` enable it |
 | `VOICE_AGENT_VAD_TURN_END_MS` | `1400` | Milliseconds of silence after speech that end a turn. Counted in 30 ms frames of audio (47 at the default), not by the clock. A whole number above zero |
 | `VOICE_AGENT_VAD_ONSET_FRAMES` | `2` | Consecutive 30 ms frames of speech that count as the start of speech, so a click does not interrupt the agent. A whole number above zero |
-| `VOICE_AGENT_VAD_SPEECH_RMS` | `0.008` | The quietest frame, as RMS on a scale where full scale is 1, that can count as speech. Lower it for a quiet microphone; a value too low makes room noise start turns. Greater than 0 and less than 1 |
+| `VOICE_AGENT_VAD_SPEECH_RMS` | `0.008` | The quietest frame, as RMS on a scale where full scale is 1, that can count as speech. Lower it for a quiet microphone; a value too low makes room noise start turns. From 0.001 (the detector's floor, -60 dBFS; a lower value would do nothing, so it is refused) to below 1 |
 
 The provider, model, voice, cadence and microphone source can also be changed at runtime from the UI or with `POST /api/config`.
 

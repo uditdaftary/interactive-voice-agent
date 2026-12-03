@@ -24,6 +24,9 @@ BuiltinBackend = Literal["auto", "cuda", "cpu"]
 BUILTIN_BACKENDS: tuple[BuiltinBackend, ...] = ("auto", "cuda", "cpu")
 
 _FALSE_SPELLINGS = frozenset({"0", "false", "no"})
+# The quietest speech level the setting accepts: the detector clamps its threshold at -60 dBFS (RMS 0.001), so a lower
+# setting would do nothing. A test pins this to the detector's own floor.
+MIN_SPEECH_RMS = 0.001
 _TRUE_SPELLINGS = frozenset({"1", "true", "yes", "on"})
 
 
@@ -167,9 +170,12 @@ def _rms_level(raw: str | None, default: float, variable: str) -> float:
     try:
         level = float(raw)
     except ValueError:
-        raise ValueError(f"{variable} must be a number between 0 and 1; got {raw!r}") from None
-    if not math.isfinite(level) or not 0.0 < level < 1.0:
-        raise ValueError(f"{variable} must be greater than 0 and less than 1; got {raw!r}")
+        raise ValueError(f"{variable} must be a number from {MIN_SPEECH_RMS} to below 1; got {raw!r}") from None
+    if not math.isfinite(level) or not MIN_SPEECH_RMS <= level < 1.0:
+        raise ValueError(
+            f"{variable} must be at least {MIN_SPEECH_RMS} (the detector never judges a frame quieter than -60 dBFS "
+            f"to be speech, so a lower value would do nothing) and less than 1; got {raw!r}"
+        )
     return level
 
 

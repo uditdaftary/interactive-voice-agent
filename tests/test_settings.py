@@ -2,6 +2,7 @@
 
 import dataclasses
 
+import numpy as np
 import pytest
 
 from voice_agent.settings import Settings, load_settings
@@ -176,6 +177,7 @@ def test_vad_defaults_and_env_overrides() -> None:
         ("VOICE_AGENT_VAD_ONSET_FRAMES", "0"),
         ("VOICE_AGENT_VAD_ONSET_FRAMES", "1.5"),
         ("VOICE_AGENT_VAD_SPEECH_RMS", "0"),
+        ("VOICE_AGENT_VAD_SPEECH_RMS", "0.0005"),
         ("VOICE_AGENT_VAD_SPEECH_RMS", "1"),
         ("VOICE_AGENT_VAD_SPEECH_RMS", "nan"),
         ("VOICE_AGENT_VAD_SPEECH_RMS", "loud"),
@@ -184,3 +186,17 @@ def test_vad_defaults_and_env_overrides() -> None:
 def test_a_bad_vad_setting_fails_at_load_and_names_the_variable(variable: str, raw: str) -> None:
     with pytest.raises(ValueError, match=variable):
         load_settings({variable: raw})
+
+
+def test_the_lowest_speech_level_is_the_detectors_own_floor() -> None:
+    """A level under the detector's -60 dBFS clamp would have no effect, so it is refused; the two numbers are one."""
+    from voice_agent.settings import MIN_SPEECH_RMS
+    from voice_agent.vad.energy_vad import VoiceActivityDetector
+
+    vad = VoiceActivityDetector(energy_threshold=MIN_SPEECH_RMS / 10)  # asks for -80 dBFS, gets the floor
+    vad._step_frame(np.zeros(480, dtype=np.float32))
+
+    assert vad.threshold_dbfs == pytest.approx(20 * np.log10(MIN_SPEECH_RMS))
+    assert load_settings({"VOICE_AGENT_VAD_SPEECH_RMS": str(MIN_SPEECH_RMS)}).vad_speech_rms == MIN_SPEECH_RMS
+    with pytest.raises(ValueError, match="at least 0.001"):
+        load_settings({"VOICE_AGENT_VAD_SPEECH_RMS": "0.0009"})
