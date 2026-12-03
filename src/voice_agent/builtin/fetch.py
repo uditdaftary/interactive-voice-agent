@@ -7,6 +7,7 @@ Standard library only, no network access except to the manifest's own URLs.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import logging
 import os
@@ -28,11 +29,14 @@ from voice_agent.builtin.manifest import (
     FileEntry,
     Manifest,
     downloads_dir,
+    files_in,
     load_manifest,
+    marker_text,
     model_path,
     repo_root,
     server_dir,
     server_exe,
+    unpacked_complete,
     unpacked_marker,
     verify_file,
 )
@@ -230,6 +234,7 @@ def _reject_unsafe(archive: zipfile.ZipFile, dest: Path) -> None:
             posix.is_absolute()
             or bool(PureWindowsPath(info.filename).drive)
             or ".." in posix.parts
+            or any(char in info.filename for char in "\r\n\x00")  # the marker lists names one per line
             or not (root / posix).resolve().is_relative_to(root)
         )
         if escapes:
@@ -244,11 +249,12 @@ def _crc32(path: Path) -> int:
     return crc
 
 
-def _already_unpacked(archive: zipfile.ZipFile, dest: Path) -> bool:
-    """True when every file of the zip is on disk with the zip's own size and CRC-32.
+def _members(archive: zipfile.ZipFile) -> list[str]:
+    return [info.filename for info in archive.infolist() if not info.is_dir()]
 
-    This adopts a folder unpacked by hand (it has no marker) without rewriting hundreds of megabytes.
-    """
+
+def _already_unpacked(archive: zipfile.ZipFile, dest: Path) -> bool:
+    """True when every file of the zip is on disk with the zip's own size and CRC-32."""
     for info in archive.infolist():
         if info.is_dir():
             continue
@@ -262,36 +268,99 @@ def _already_unpacked(archive: zipfile.ZipFile, dest: Path) -> bool:
     return True
 
 
+def _write_marker(directory: Path, archive: FileEntry, members: list[str]) -> None:
+    marker = unpacked_marker(directory, archive)
+    temporary = marker.with_name(marker.name + ".tmp")
+    temporary.write_text(marker_text(archive, members), encoding="utf-8")
+    os.replace(temporary, marker)
+
+
+def _extract(archive: zipfile.ZipFile, into: Path) -> None:
+    """Write every member under `into`. Names were checked by `_reject_unsafe` before this is called."""
+    for info in archive.infolist():
+        target = into / info.filename
+        if info.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(info) as source, target.open("wb") as out:
+            shutil.copyfileobj(source, out, CHUNK_BYTES)
+
+
+def _swap_into_place(stage: Path, dest: Path) -> None:
+    """Rename the finished `stage` folder to `dest`. An existing `dest` is set aside first and put back on failure."""
+    old = dest.with_name(dest.name + ".replaced")
+    if dest.exists():
+        os.replace(dest, old)
+        try:
+            os.replace(stage, dest)
+        except OSError:
+            os.replace(old, dest)
+            raise
+        try:
+            shutil.rmtree(old)
+        except OSError as exc:
+            log.warning("could not remove the replaced folder %s: %s", old, exc)
+    else:
+        os.replace(stage, dest)
+
+
+def _adopt(zips: list[tuple[FileEntry, zipfile.ZipFile]], dest: Path) -> bool:
+    """Accept a folder unpacked by hand, with no marker, if it holds exactly the zips' files, unchanged.
+
+    This avoids rewriting hundreds of megabytes that are already right. Nothing in `dest` is written
+    except the markers.
+    """
+    if not dest.is_dir():
+        return False
+    listed = {name for _, zf in zips for name in _members(zf)}
+    try:
+        if files_in(dest, [a for a, _ in zips]) != listed:
+            return False
+    except OSError as exc:
+        log.warning("could not list %s: %s", dest, exc)
+        return False
+    if not all(_already_unpacked(zf, dest) for _, zf in zips):
+        return False
+    for archive, zf in zips:
+        _write_marker(dest, archive, _members(zf))
+    return True
+
+
 def unpack(archives: tuple[FileEntry, ...], downloads: Path, dest: Path) -> None:
-    """Unpack verified zips into `dest`. Each zip's marker is written only after it is fully in place."""
-    pending = [a for a in archives if not _marked(dest, a)]
-    if not pending:
+    """Unpack the verified zips of one backend into `dest`, all or nothing.
+
+    The zips go into a sibling staging folder together with their markers, and that folder replaces `dest`
+    only once everything is in it. A crash leaves `dest` as it was (or absent), never half written, and
+    anything in an old `dest` that the zips do not list is gone afterwards.
+    """
+    if unpacked_complete(dest, archives):
         _say(f"verified {dest}: already unpacked")
         return
-    dest.mkdir(parents=True, exist_ok=True)
-    for archive in pending:
-        unpacked_marker(dest, archive).unlink(missing_ok=True)  # a stale marker must not outlive a rewrite
-    opened = [(a, zipfile.ZipFile(downloads / a.name)) for a in pending]
-    try:
-        for _, zf in opened:
+    with contextlib.ExitStack() as stack:
+        zips = [(a, stack.enter_context(zipfile.ZipFile(downloads / a.name))) for a in archives]
+        for _, zf in zips:
             _reject_unsafe(zf, dest)  # check every zip before any file is written
-        for archive, zf in opened:
-            if _already_unpacked(zf, dest):
-                _say(f"verified {dest}: {archive.name} is already unpacked there, nothing rewritten")
-            else:
+        if _adopt(zips, dest):
+            _say(f"verified {dest}: already unpacked there, nothing rewritten")
+            return
+        stage = dest.with_name(dest.name + ".unpacking")
+        for leftover in (stage, dest.with_name(dest.name + ".replaced")):
+            if leftover.exists():
+                shutil.rmtree(leftover)  # from an earlier run that was cut off
+        stage.mkdir(parents=True)
+        try:
+            for archive, zf in zips:
                 _say(f"unpacking {archive.name} into {dest}")
-                zf.extractall(dest)
-            unpacked_marker(dest, archive).write_text(archive.sha256, encoding="ascii")
-    finally:
-        for _, zf in opened:
-            zf.close()
-
-
-def _marked(dest: Path, archive: FileEntry) -> bool:
-    try:
-        return unpacked_marker(dest, archive).read_text(encoding="ascii").strip() == archive.sha256
-    except FileNotFoundError:
-        return False
+                _extract(zf, stage)
+                _write_marker(stage, archive, _members(zf))
+            _swap_into_place(stage, dest)
+        except BaseException:
+            try:
+                shutil.rmtree(stage)
+            except OSError as exc:
+                log.warning("could not remove the unfinished folder %s: %s", stage, exc)
+            raise
 
 
 # -------------------------------------------------------------------- entry

@@ -31,10 +31,12 @@ from voice_agent.builtin.manifest import (
     Manifest,
     Model,
     load_manifest,
+    marker_text,
     model_path,
     server_dir,
     server_exe,
     server_ready,
+    unpacked_complete,
     unpacked_marker,
     verify_file,
 )
@@ -135,18 +137,28 @@ def test_default_root_is_the_current_directory(tmp_path: Path, monkeypatch: pyte
     assert model_path("gpt-oss-20b") == Path.cwd() / "models" / "llm" / "gpt-oss-20b-MXFP4.gguf"
 
 
-def test_server_ready_needs_every_marker_and_the_executable(tmp_path: Path) -> None:
+def test_server_ready_needs_every_marker_the_executable_and_no_other_file(tmp_path: Path) -> None:
     archives = load_manifest().llama_cpp.backends["cuda"]
     directory = server_dir("cuda", tmp_path)
     directory.mkdir(parents=True)
+    listed = {archives[0]: [EXE_NAME, "ggml-cpu.dll"], archives[1]: ["cudart.dll"]}
     server_exe("cuda", tmp_path).write_bytes(b"")
     assert not server_ready("cuda", tmp_path)  # a lone executable is what a crash during unpacking leaves
-    unpacked_marker(directory, archives[0]).write_text(archives[0].sha256)
+    (directory / "ggml-cpu.dll").write_bytes(b"")
+    (directory / "cudart.dll").write_bytes(b"")
+    unpacked_marker(directory, archives[0]).write_text(marker_text(archives[0], listed[archives[0]]))
     assert not server_ready("cuda", tmp_path)
-    unpacked_marker(directory, archives[1]).write_text("0" * 64)  # a marker from some other zip
-    assert not server_ready("cuda", tmp_path)
-    unpacked_marker(directory, archives[1]).write_text(archives[1].sha256)
+    unpacked_marker(directory, archives[1]).write_text(marker_text(FileEntry("x", ("https://x",), 1, "0" * 64), []))
+    assert not server_ready("cuda", tmp_path)  # a marker from some other zip
+    unpacked_marker(directory, archives[1]).write_text(marker_text(archives[1], listed[archives[1]]))
     assert server_ready("cuda", tmp_path)
+
+    (directory / "ggml-planted.dll").write_bytes(b"")  # llama-server would load this one
+    assert not server_ready("cuda", tmp_path)
+    (directory / "ggml-planted.dll").unlink()
+    assert server_ready("cuda", tmp_path)
+    (directory / "cudart.dll").unlink()  # a listed file that is gone
+    assert not server_ready("cuda", tmp_path)
 
 
 # ---------------------------------------------------------------- download
@@ -343,7 +355,7 @@ def _zip_bytes(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-@pytest.mark.parametrize("name", ["../evil.txt", "/abs/evil.txt", "C:/evil.txt", "C:\\evil.txt", "a\\..\\..\\evil.txt"])
+@pytest.mark.parametrize("name", ["../evil.txt", "/abs/evil.txt", "C:/evil.txt", "C:\\evil.txt", "a\\..\\..\\evil.txt", "two\nlines.txt"])
 def test_zip_slip_entries_are_rejected_before_anything_is_written(tmp_path: Path, name: str) -> None:
     blob = _zip_bytes({"fine.txt": b"ok", name: b"bad"})
     archive = _entry("s.zip", blob)
@@ -366,7 +378,7 @@ def test_unpack_writes_a_marker_and_a_marked_folder_is_skipped(
     dest = tmp_path / "server"
     unpack((archive,), tmp_path, dest)
     assert (dest / "sub" / "lib.dll").read_bytes() == b"dll"
-    assert unpacked_marker(dest, archive).read_text() == archive.sha256
+    assert unpacked_marker(dest, archive).read_text() == marker_text(archive, [EXE_NAME, "sub/lib.dll"])
 
     def boom(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("opened the zip of an already unpacked folder")
@@ -388,9 +400,10 @@ def test_a_folder_unpacked_by_hand_is_adopted_without_rewriting_it(
     def boom(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("rewrote a folder that already matches the zip")
 
-    monkeypatch.setattr(zipfile.ZipFile, "extractall", boom)
+    monkeypatch.setattr(fetch_module, "_extract", boom)
     unpack((archive,), tmp_path, dest)
     assert unpacked_marker(dest, archive).exists()
+    assert unpacked_complete(dest, (archive,))
 
 
 def test_a_half_unpacked_folder_is_rewritten_not_trusted(tmp_path: Path) -> None:
@@ -403,6 +416,95 @@ def test_a_half_unpacked_folder_is_rewritten_not_trusted(tmp_path: Path) -> None
     unpack((archive,), tmp_path, dest)
     assert (dest / EXE_NAME).read_bytes() == b"complete exe"
     assert (dest / "lib.dll").read_bytes() == b"dll"
+
+
+def _zip_entry(directory: Path, members: dict[str, bytes]) -> FileEntry:
+    """Write a zip named s.zip into `directory` and return the manifest entry that describes it."""
+    blob = _zip_bytes(members)
+    (directory / "s.zip").write_bytes(blob)
+    return _entry("s.zip", blob)
+
+
+def test_a_planted_file_beside_matching_files_is_not_adopted_and_is_removed(tmp_path: Path) -> None:
+    archive = _zip_entry(tmp_path, {EXE_NAME: b"exe"})
+    dest = tmp_path / "server"
+    dest.mkdir()
+    (dest / EXE_NAME).write_bytes(b"exe")  # unchanged, so only the extra file argues against adopting
+    (dest / "ggml-planted.dll").write_bytes(b"evil")
+    unpack((archive,), tmp_path, dest)
+    assert not (dest / "ggml-planted.dll").exists()
+    assert unpacked_complete(dest, (archive,))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["s.zip", "server"]  # no staging or replaced folder left
+
+
+def test_a_crash_before_the_swap_leaves_the_previous_ready_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dest = tmp_path / "server"
+    old_archive = _zip_entry(tmp_path, {EXE_NAME: b"v1"})
+    unpack((old_archive,), tmp_path, dest)
+    new_archive = _zip_entry(tmp_path, {EXE_NAME: b"v2", "new.dll": b"n"})
+    real_swap = fetch_module._swap_into_place
+
+    def power_cut(*_args: object, **_kwargs: object) -> None:
+        raise OSError("power cut between the extract and the rename")
+
+    monkeypatch.setattr(fetch_module, "_swap_into_place", power_cut)
+    with pytest.raises(OSError, match="power cut"):
+        unpack((new_archive,), tmp_path, dest)
+    assert unpacked_complete(dest, (old_archive,))  # the previous folder is untouched and still ready
+    assert (dest / EXE_NAME).read_bytes() == b"v1"
+    assert not unpacked_complete(dest, (new_archive,))
+
+    monkeypatch.setattr(fetch_module, "_swap_into_place", real_swap)
+    unpack((new_archive,), tmp_path, dest)
+    assert unpacked_complete(dest, (new_archive,))
+    assert (dest / EXE_NAME).read_bytes() == b"v2"
+
+
+def test_a_crash_before_the_swap_with_no_previous_folder_leaves_no_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _zip_entry(tmp_path, {EXE_NAME: b"exe"})
+    dest = tmp_path / "server"
+
+    def power_cut(*_args: object, **_kwargs: object) -> None:
+        raise OSError("power cut")
+
+    monkeypatch.setattr(fetch_module, "_swap_into_place", power_cut)
+    with pytest.raises(OSError, match="power cut"):
+        unpack((archive,), tmp_path, dest)
+    assert not dest.exists()  # nothing that looks like a server folder, complete or not
+    assert not unpacked_complete(dest, (archive,))
+
+
+def test_a_failed_rename_puts_the_old_folder_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dest = tmp_path / "server"
+    old_archive = _zip_entry(tmp_path, {EXE_NAME: b"v1"})
+    unpack((old_archive,), tmp_path, dest)
+    new_archive = _zip_entry(tmp_path, {EXE_NAME: b"v2"})
+    real_replace = os.replace
+
+    def refuse_the_staging_folder(source: str | Path, target: str | Path) -> None:
+        if Path(source).name.endswith(".unpacking"):
+            raise OSError("rename refused")
+        real_replace(source, target)
+
+    monkeypatch.setattr(fetch_module.os, "replace", refuse_the_staging_folder)
+    with pytest.raises(OSError, match="rename refused"):
+        unpack((new_archive,), tmp_path, dest)
+    assert unpacked_complete(dest, (old_archive,))
+    assert (dest / EXE_NAME).read_bytes() == b"v1"
+
+
+def test_leftovers_of_a_cut_off_run_are_cleared(tmp_path: Path) -> None:
+    archive = _zip_entry(tmp_path, {EXE_NAME: b"exe"})
+    for leftover in ("server.unpacking", "server.replaced"):
+        (tmp_path / leftover).mkdir()
+        (tmp_path / leftover / "junk.dll").write_bytes(b"junk")
+    unpack((archive,), tmp_path, tmp_path / "server")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["s.zip", "server"]
+    assert not (tmp_path / "server" / "junk.dll").exists()
 
 
 # ------------------------------------------------------------------- fetch

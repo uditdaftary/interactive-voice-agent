@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -127,29 +127,56 @@ def server_exe(backend: Backend, root: Path | None = None, manifest: Manifest | 
 
 
 def unpacked_marker(directory: Path, archive: FileEntry) -> Path:
-    """Written after one zip is fully unpacked into `directory`; it holds that zip's sha256."""
+    """Written after a zip is fully unpacked into `directory`; see `marker_text` for what it holds."""
     return directory / f"{archive.name}.unpacked"
 
 
+def marker_text(archive: FileEntry, members: Iterable[str]) -> str:
+    """The zip's sha256 on the first line, then every file the zip put in the folder, one per line."""
+    return "\n".join([archive.sha256, *sorted(members)]) + "\n"
+
+
+def _read_marker(directory: Path, archive: FileEntry) -> frozenset[str] | None:
+    try:
+        lines = unpacked_marker(directory, archive).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    return frozenset(lines[1:]) if lines and lines[0] == archive.sha256 else None
+
+
+def files_in(directory: Path, archives: Iterable[FileEntry]) -> set[str]:
+    """Every file under `directory` as a posix path, leaving out the markers of `archives`."""
+    markers = {unpacked_marker(directory, archive).name for archive in archives}
+    return {p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()} - markers
+
+
+def unpacked_complete(directory: Path, archives: tuple[FileEntry, ...]) -> bool:
+    """True when every zip has its marker and the folder holds exactly the files those zips list.
+
+    A file that no zip lists is refused, not ignored: llama-server loads every `ggml-*.dll` it finds in
+    its own folder, so a stray one would run inside the server.
+    """
+    listed: set[str] = set()
+    for archive in archives:
+        members = _read_marker(directory, archive)
+        if members is None:
+            return False
+        listed |= members
+    try:
+        return files_in(directory, archives) == listed
+    except OSError as exc:
+        log.warning("could not list %s: %s", directory, exc)
+        return False
+
+
 def server_ready(backend: Backend, root: Path | None = None, manifest: Manifest | None = None) -> bool:
-    """True only when every zip of the backend finished unpacking and the executable is there.
+    """True only when every zip of the backend finished unpacking, nothing else is in the folder, and the exe is there.
 
     The executable alone proves nothing: a crash part way through unpacking can leave it behind.
     """
     manifest = manifest or load_manifest()
-    directory = server_dir(backend, root, manifest)
-    markers_ok = all(
-        _read_text(unpacked_marker(directory, archive)) == archive.sha256
-        for archive in manifest.llama_cpp.backends[backend]
-    )
-    return markers_ok and server_exe(backend, root, manifest).is_file()
-
-
-def _read_text(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return None
+    archives = manifest.llama_cpp.backends[backend]
+    return unpacked_complete(server_dir(backend, root, manifest), archives) and server_exe(backend, root, manifest).is_file()
 
 
 def verify_file(path: Path, size: int, sha256: str) -> bool:
