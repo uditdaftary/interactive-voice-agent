@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from fakes import RecordingSocket
+from fakes import FakeDriver, FakeInputStream, RecordingSocket
 from voice_agent.audio.hub import FRAME_SAMPLES, QUEUE_BOUND, AudioHub, to_pcm16
 from voice_agent.orchestrator.state_machine import SessionState
 from voice_agent.server.connection_manager import ConnectionManager
@@ -391,38 +391,6 @@ async def test_no_vad_events_are_built_with_nobody_connected(rig: Rig, monkeypat
 
 
 # --- the host microphone -------------------------------------------------------------------------------------------
-
-
-class FakeInputStream:
-    """A PortAudio input stream that is not one: `callback` is what the driver's thread would call with each block."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-        self.callback = kwargs["callback"]
-        self.started = self.stopped = self.closed = False
-
-    def start(self) -> None:
-        self.started = True
-
-    def stop(self) -> None:
-        self.stopped = True
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class FakeDriver:
-    """The stream factory the hub is given instead of `sounddevice.InputStream`. `fail` is raised when opening."""
-
-    def __init__(self, fail: Exception | None = None) -> None:
-        self.fail = fail
-        self.streams: list[FakeInputStream] = []
-
-    def __call__(self, **kwargs: Any) -> FakeInputStream:
-        if self.fail is not None:
-            raise self.fail
-        self.streams.append(FakeInputStream(**kwargs))
-        return self.streams[-1]
 
 
 def block(rms: float, index: int = 0) -> np.ndarray:

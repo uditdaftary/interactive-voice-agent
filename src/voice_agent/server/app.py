@@ -216,6 +216,7 @@ def create_app(
     search: Optional[SearchFn] = None,
     allowed_hosts: Optional[list[str]] = None,
     builtin_factory: Optional[Callable[[str], BuiltinServer]] = None,
+    host_stream_factory: Optional[Callable[..., Any]] = None,
 ) -> FastAPI:
     """Create and configure the unified FastAPI application.
 
@@ -232,6 +233,8 @@ def create_app(
         builtin_factory: Builds the built-in model's server for a model id. Defaults to the supervised llama-server.
         The last five are ignored when `narration_engine` is supplied.
         allowed_hosts: Host header names the server answers to. Defaults to loopback only; tests add `testserver`.
+        host_stream_factory: Opens the host microphone's input stream (the keyword arguments of
+            `sounddevice.InputStream`). Defaults to `sounddevice`; tests pass a fake, so none opens a real device.
 
     Returns:
         Configured FastAPI application instance.
@@ -277,6 +280,7 @@ def create_app(
         settings=resolved_settings,
         on_utterance=utterance_sink(app),
         on_mic_error=manager.announce_mic_error,
+        host_stream_factory=host_stream_factory,
     )
     app.state.audio_hub = hub
     manager.attach_hub(hub)
