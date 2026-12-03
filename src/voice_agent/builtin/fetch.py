@@ -200,6 +200,9 @@ def download(entry: FileEntry, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     failures: list[str] = []
+    # ponytail: a `.part` left by a failed url is resumed by the next url. The checksum still catches junk, and
+    # every manifest entry has one url, so it costs a rerun at worst. Once a mirror is prepended, delete the
+    # `.part` between urls and retry a failed resumed download once from byte 0.
     for url in entry.urls:
         _say(f"downloading {entry.name} from {urlsplit(url).netloc}")
         try:
