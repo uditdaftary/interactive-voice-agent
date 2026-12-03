@@ -11,6 +11,8 @@ import io
 import os
 import random
 import re
+import subprocess
+import sys
 import threading
 import types
 import urllib.request
@@ -648,6 +650,19 @@ def test_auto_falls_back_to_cpu_when_nvidia_smi_fails_to_run(monkeypatch: pytest
     monkeypatch.setattr(fetch_module.shutil, "which", lambda _name: "nvidia-smi")
     monkeypatch.setattr(fetch_module.subprocess, "run", broken)
     assert resolve_backend("auto") == "cpu"
+
+
+def test_auto_survives_nvidia_smi_output_that_does_not_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_run = subprocess.run
+    # 0x81 and 0xFF are invalid in UTF-8 and 0x81 is undefined in cp1252, so a strict decode would raise.
+    program = "import sys; sys.stdout.buffer.write(b'CUDA UMD Version: 13.5 ' + bytes([0x81, 0xFF]))"
+
+    def run_fake_smi(_command: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return real_run([sys.executable, "-c", program], **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr(fetch_module.shutil, "which", lambda _name: "nvidia-smi")
+    monkeypatch.setattr(fetch_module.subprocess, "run", run_fake_smi)
+    assert resolve_backend("auto") == "cuda"
 
 
 def test_an_explicit_backend_is_never_second_guessed(monkeypatch: pytest.MonkeyPatch) -> None:

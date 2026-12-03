@@ -79,7 +79,10 @@ def resolve_backend(requested: Literal["auto", "cuda", "cpu"]) -> Backend:
         log.info("auto backend: no nvidia-smi on PATH, using cpu")
         return "cpu"
     try:
-        report = subprocess.run([smi], capture_output=True, text=True, timeout=15, check=False).stdout
+        # The regex needs only ASCII; undecodable bytes elsewhere in the report must not abort the fetch.
+        report = subprocess.run(
+            [smi], capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False
+        ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("auto backend: nvidia-smi did not run (%s), using cpu", exc)
         return "cpu"
