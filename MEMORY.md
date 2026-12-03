@@ -2,6 +2,8 @@
 
 *Persistent Knowledge Store, Hardware Constraints, Mathematical Models, and Invariant Rules*
 
+This file records decisions as they were made. Where a section has a **Superseded** note, the note says what the code does now. Sections without one may be out of date, so the README and the code are the current reference. Timings in this file are not measured unless a test is named beside them.
+
 ---
 
 ## 1. System Invariants & Hardware Constraints
@@ -30,16 +32,18 @@
 +---------------------------------------------------------------------------------+
 ```
 
+**Superseded:** the TTS chain is now `edge`, then `pyttsx3`, with `pocket` as an optional primary; STT is faster-whisper on the CPU, with Moonshine optional. See ADR-01.
+
 ---
 
 ## 2. Low-Latency Performance Guarantees
 
 | Metric | Budget | Measured Implementation | Strategy |
 | :--- | :--- | :--- | :--- |
-| **Barge-In Truncation Latency** | $< 50\text{ ms}$ | **$0.02 - 2.1\text{ ms}$** | Instant ring buffer pointer drain with 2ms half-cosine micro-fadeout. |
-| **Acoustic Pop on Interruption** | $0\text{ clicks}$ | **$0\text{ step-discontinuity}$** | Half-cosine window attenuates wave to 0 in 48 samples @ 24kHz. |
-| **Turnaround Latency (User stop -> Voice)** | $< 800\text{ ms}$ | **$\sim 620\text{ ms}$** | 60ms VAD onset + 210ms Moonshine Tiny + 180ms TTFT + 140ms PocketTTS chunk. |
-| **PortAudio Callback Stability** | $0\text{ exceptions}$ | **$100\%\text{ safe}$** | Zero-allocation `read_into` with automatic silence padding on starvation. |
+| **Barge-In Truncation Latency** | $< 50\text{ ms}$ | Benchmarks: `test_end_to_end_barge_in_latency_benchmark` times `HybridMicrophoneBridge`, `VoiceActivityDetector` and `AudioRingBuffer` (not run by the web server), median under 50 ms over 100 runs; `test_atomic_ring_buffer_drain_latency_benchmark` times the buffer drain alone, median under 1 ms over 1,000 runs. The server's own barge-in path is not timed. | Ring buffer pointer drain with 2ms half-cosine micro-fadeout. |
+| **Acoustic Pop on Interruption** | $0\text{ clicks}$ | not measured | Half-cosine window attenuates wave to 0 in 48 samples @ 24kHz. |
+| **Turnaround Latency (User stop -> Voice)** | $< 800\text{ ms}$ | not measured | Component estimates only; no end-to-end measurement exists. |
+| **PortAudio Callback Stability** | $0\text{ exceptions}$ | not measured | Zero-allocation `read_into` with automatic silence padding on starvation. |
 
 ---
 
@@ -81,6 +85,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 1. **ADR-01: CPU-Only Execution for STT and TTS on 4GB GPUs**
    - *Decision*: STT (Moonshine Tiny / SenseVoice via `sherpa-onnx`) and TTS (PocketTTS via `pocket_voice_worker.py`) run strictly on CPU.
    - *Rationale*: Offloading either model to CUDA alongside the 2.7GB Qwen 4B model blows past 4096 MiB VRAM and crashes with CUDA OOM.
+   - *Superseded*: TTS runs through the chain in `src/voice_agent/tts/backends.py` (`edge`, then `pyttsx3`; `pocket` is optional as primary and runs on the CPU in process). The `pocket_voice_worker.py` process above no longer exists. STT is faster-whisper on the CPU by default, with the optional Moonshine worker (`local_stt_worker.py`, `sherpa-onnx`). The server does not select the SenseVoice kind that the worker also supports.
 2. **ADR-02: Generation Fencing for In-Flight TTS Chunks**
    - *Decision*: `AudioRingBuffer` tags writes with a monotonic generation token incremented on `drain()`.
    - *Rationale*: Completely prevents stale in-flight synthesized audio chunks from a cancelled conversational turn from re-entering the playback buffer post-interruption ("zombie speech").
@@ -110,7 +115,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
       - Replace sequential WebSocket broadcast loops with non-blocking concurrent fan-out `asyncio.gather(*[_safe_send(ws)...])` and atomic set-difference pruning `self.active_connections = [ws for ws in self.active_connections if ws not in dead_set]`.
       - On microphone source transitions (`switch_source`), flush FIFO accumulation buffers and reset IIR filter states while strictly preserving `noise_floor_dbfs` to avoid triggering false barge-in interruptions from ambient room acoustics.
       - Advance playhead tracking in `AudioRingBuffer.read_into()` by `samples_requested` during active playback underrun (`filled > 0 or had_active_tail`), but freeze playhead tracking when completely idle to prevent infinite clock runaway.
-      - Precompute and cache the 2ms half-cosine micro-fadeout window during `AudioRingBuffer.__init__` to achieve $\le 0.02\text{ms}$ drain latency under full concurrency load.
+      - Precompute and cache the 2ms half-cosine micro-fadeout window during `AudioRingBuffer.__init__`, so the drain path does not compute it.
       - Guard HUD canvas animations via the Page Visibility API (`document.hidden` / `visibilitychange`) to prevent queue backlog in background tabs, and enforce single-timer invariance across all teleprompter cadence and navigation transitions.
     - *Rationale*: Eliminates head-of-line broadcast blocking, eliminates acoustic step pulses and false barge-in triggers on mic toggle, guarantees teleprompter word highlighting synchrony with physical DAC playback, and protects client-side CPU resources.
 12. **ADR-12: Server-Side Neural Speech Recognition & Turn-Taking VAD Accumulation**
@@ -193,7 +198,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
      "threshold_dbfs": -42.0
    }
    ```
-3. **Sub-50ms Barge-In Signal (`barge_in`)**:
+3. **Barge-In Signal (`barge_in`)**:
    ```json
    {
      "type": "barge_in",
@@ -280,7 +285,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 ```
 - **Browser Mic Mode**: Receives raw PCM chunks over WebSocket from client-side Web Audio API (`getUserMedia`).
 - **Host Mic Mode**: Reads from the server machine's physical microphone via `sounddevice.InputStream`.
-- **Virtual Audio Loopback**: In-memory test audio generator producing configurable silence, tones, or synthesized voice frames, enabling 100% headless automated test coverage without physical hardware dependencies.
+- **Virtual Audio Loopback**: In-memory test audio generator producing configurable silence, tones, or synthesized voice frames, so tests can run headless without physical hardware.
 
 ### 5.4. Document Ingestion, Multi-Tier TTS, and Live Web Search Grounding (Sprint 3)
 1. **Document Ingestion Pipeline (`voice_agent.document.parser`)**:
@@ -291,6 +296,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
    - Primary: High-fidelity `edge-tts` mapped to Cyberpunk resident personas (David Martinez: `en-US-GuyNeural`, Lucy Kushinada: `en-US-JennyNeural`, V Male: `en-US-ChristopherNeural`, V Female: `en-US-AriaNeural`, Johnny Silverhand: `en-US-EricNeural`).
    - Secondary: Local Windows SAPI5 (`pyttsx3`) offline synthesis.
    - Fallback: Deterministic synthetic audio frames + browser Web Speech API.
+   - *Superseded*: `voice_agent.tts.synthesizer` no longer exists. TTS is the chain in `src/voice_agent/tts/backends.py` (`edge`, then `pyttsx3`, with `pocket` optional as primary). The synthetic audio fallback was removed, and the voice mapping is now `CHARACTER_AUDIO_PROFILES` in the same file, which matches section 5.5.
 3. **Multi-Provider LLM & DuckDuckGo Web Grounding (`voice_agent.llm.client`)**:
    - Supports local Ollama (`http://localhost:11434`), OpenAI, Groq, and custom endpoints with token streaming and punctuation-boundary chunking.
    - Real-time internet web search grounding via `duckduckgo_search` (`ddgs`) triggered dynamically when the user interrupts narration with ad-hoc questions.
@@ -299,7 +305,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 ### 5.5. Production Studio, Direct Microphone Barge-In & Authentic Character Prosody (Sprint 4)
 1. **Direct Microphone Barge-In with Hybrid VAD & Web Speech Recognition (ADR-09)**:
    - User voice interruption is supported via dual modalities:
-     - **Push-to-Talk / Click-to-Speak (`[🎙️ BARGE IN & SPEAK]` or `Space`/`V`)**: Halts ongoing narration in $< 0.05$ms and activates Web Speech API (`SpeechRecognition`) for live transcript streaming directly into the query prompt.
+     - **Push-to-Talk / Click-to-Speak (`[🎙️ BARGE IN & SPEAK]` or `Space`/`V`)**: Halts ongoing narration and activates Web Speech API (`SpeechRecognition`) for live transcript streaming directly into the query prompt.
      - **Hands-Free RMS VAD Detection**: Browser Web Audio monitors microphone RMS energy. If speech energy exceeds $-24\text{ dBFS}$ during active narration, it automatically interrupts playback and captures the user's spoken question.
      - Muted monitor node (`gain = 0.0`) routing microphone processor to destination, completely preventing speaker acoustic feedback loops.
 2. **Cyberpunk Character Audio Profiles & Persona Prosody (ADR-10)**:
@@ -328,6 +334,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 1. **Local Neural STT Engine (`voice_agent.stt.recognizer.STTEngine`)**:
    - High-throughput local speech recognition using `faster-whisper` (`tiny.en`, INT8 quantized, CPU inference, $< 350$ms latency budget).
    - Dynamic fallbacks: secondary `SpeechRecognition` library, tertiary deterministic `MockSTTEngine` for headless CI environments.
+   - *Superseded*: `voice_agent.stt.recognizer` and `STTEngine` no longer exist, and neither do the `SpeechRecognition` and `MockSTTEngine` fallbacks. STT is the `SttBackend` protocol in `src/voice_agent/stt/backends.py`, with faster-whisper (`WhisperBackend`) or Moonshine (`MoonshineBackend`, optional) chosen by `VOICE_AGENT_STT_BACKEND`. `POST /api/transcribe` still exists.
    - Accepts raw PCM bytes, bytearrays, float32, or int16 numpy arrays at 16kHz; filters near-zero amplitude noise (< 0.01 peak).
    - Dedicated REST endpoint `POST /api/transcribe` accepting multipart audio uploads (`.wav` or raw `.pcm`) returning JSON transcript and duration telemetry.
 2. **Speech Turn Accumulator & Dynamic Pause Detection (`voice_agent.stt.accumulator.SpeechTurnAccumulator`)**:
@@ -398,6 +405,6 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
      - **Intent 7: Inquisitive Fallback & Dynamic Closers** -> eliminated formulaic canned wrappers ("Listen up samurai, tapped into the net...") in favor of natural conversational dialogue and fluid transitions back to the narrative.
 3. **Verification**:
    - Added `tests/test_conversational_dialogue.py` (6 tests) and extended `tests/test_speech_accumulator.py` (2 tests).
-   - 100% test pass rate across all 213 tests in 67.84s.
+   - Historical: 213 tests passed at this point (67.84 s on the machine of the time). This is not a current result.
 
 
