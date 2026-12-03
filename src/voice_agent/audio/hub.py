@@ -372,22 +372,27 @@ class AudioHub:
             accumulator.feed(to_pcm16(rest), False, end_on_silence=False)
 
     def _take_frame(self, frame: np.ndarray) -> None:
-        """One 30 ms frame, in this order: the detector, the barge-in, the accumulator, the end of the turn."""
+        """One 30 ms frame, in this order: the detector, the barge-in, the accumulator, the end of the turn.
+
+        With hands-free off the detector still runs (the meter moves) but decides nothing: no barge-in, and no turn
+        except one held by Speak, which `voice_start` and `voice_end` segment. This holds for every source.
+        """
         vad = self.vad
         is_speech = vad.process_frame(frame)
         self._publish_level(is_speech)
 
         manager = self._manager
         session = manager.session
+        hands_free = manager.hands_free
         started_speaking = is_speech and not self._speaking
         self._speaking = is_speech
-        if started_speaking and session.state in ("NARRATING", "REPLYING"):
+        if started_speaking and hands_free and session.state in ("NARRATING", "REPLYING"):
             # The user started speaking over the agent. Runs here, on the loop, so it cannot race the replies.
             manager.trigger_barge_in()
 
         pcm = to_pcm16(frame)
         accumulator = manager.accumulator
-        if session.state in LISTENING_STATES and not session.turn_claimed:
+        if session.state in LISTENING_STATES and not session.turn_claimed and (hands_free or session.deadline_held):
             accumulator.arm()
             utterance = accumulator.feed(
                 pcm,
@@ -401,8 +406,8 @@ class AudioHub:
             if utterance:
                 self._on_utterance(utterance)
         else:
-            # Not listening (or the turn is already with the recognizer): only the pre-roll is kept, so initial
-            # consonants are never lost and an hour of narration does not buffer an hour of microphone.
+            # Not listening, or listening for Speak only, or the turn is already with the recognizer: only the pre-roll
+            # is kept, so initial consonants are never lost and an hour of narration does not buffer an hour of microphone.
             accumulator.disarm()
             accumulator.feed(pcm, is_speech, loud=vad.frame_is_loud)
 

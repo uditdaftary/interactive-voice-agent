@@ -107,6 +107,7 @@ class ConnectionManager:
         self._accumulator: Optional[Any] = accumulator
         self._stt_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._audio_pipeline_warned = False
+        self._hands_free = True
 
         # Optional callbacks for DSP / Orchestrator integration
         self._audio_sink: Optional[Callable[[bytes], Any]] = None
@@ -350,6 +351,17 @@ class ConnectionManager:
             self._cadence = cadence
 
     @property
+    def hands_free(self) -> bool:
+        """Whether the speech detector may interrupt the agent and start a turn (on by default). Off, only Speak does;
+        the audio still flows, so Speak works and the meter moves. One setting for every tab and every microphone."""
+        with self._lock:
+            return self._hands_free
+
+    def set_hands_free(self, enabled: bool) -> None:
+        with self._lock:
+            self._hands_free = enabled
+
+    @property
     def generation(self) -> int:
         with self._lock:
             return self._generation
@@ -555,6 +567,7 @@ class ConnectionManager:
                 tts_status=statuses.tts_status,
                 stt_status=statuses.stt_status,
                 web_speech_preview=statuses.web_speech_preview,
+                hands_free=self._hands_free,
             )
 
     @staticmethod

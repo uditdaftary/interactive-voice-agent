@@ -83,9 +83,14 @@ def test_the_microphone_handler_sends_audio_and_decides_nothing() -> None:
     assert "this.send(pcm16.buffer)" in handler
 
 
-def test_the_page_streams_the_microphone_only_when_hands_free_is_on_or_speak_is_held() -> None:
-    assert "!micShouldStream()" in microphone_handler()
-    assert re.search(r"function micShouldStream\(\) \{\s*return handsFreeEnabled \|\| isVoiceListening;", HUD_SOURCE)
+def test_hands_free_is_the_servers_setting_and_the_page_streams_while_the_browser_is_the_source() -> None:
+    handler = microphone_handler()
+    assert "micShouldStream" not in HUD_SOURCE  # the page no longer decides when audio is sent
+    assert "if (!this.isConnected || this.micSource !== 'browser') return;" in handler
+    assert "{ type: 'set_hands_free', enabled: !handsFreeEnabled }" in HUD_SOURCE
+    assert "if (msg.hands_free !== undefined) {" in HUD_SOURCE  # every tab shows what the server says
+    toggle = HUD_SOURCE[HUD_SOURCE.index("function toggleHandsFree()") : HUD_SOURCE.index("function toggleHandsFree()") + 900]
+    assert "handsFreeEnabled = " not in toggle  # the toggle changes when the state_sync arrives, not when it is clicked
 
 
 def test_speak_sends_voice_start_and_the_page_shows_a_host_microphone_that_would_not_open() -> None:

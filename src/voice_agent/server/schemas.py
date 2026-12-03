@@ -115,6 +115,15 @@ class VoiceStartMessage(BaseProtocolMessage):
     mode: Literal["ptt"] = Field(default="ptt", description="The only mode a client starts a turn in")
 
 
+class SetHandsFreeMessage(BaseProtocolMessage):
+    """The owner turned hands-free on or off. Off, the server's speech detector neither interrupts the agent nor starts a
+    turn, whichever microphone is in use; only Speak (`voice_start` and `voice_end`) does. The setting is carried in
+    every `state_sync`, so every tab shows the same toggle."""
+
+    type: Literal["set_hands_free"] = "set_hands_free"
+    enabled: Annotated[bool, Field(strict=True, description="True for hands-free, false for Speak only")]
+
+
 class SetCadenceMessage(BaseProtocolMessage):
     """Client request to update playback reading speed cadence multiplier."""
 
@@ -227,6 +236,7 @@ ClientMessage = Union[
     SelectVoiceMessage,
     SetMicSourceMessage,
     VoiceStartMessage,
+    SetHandsFreeMessage,
     SetCadenceMessage,
     PlaybackControlMessage,
     QueryInterruptionMessage,
@@ -296,6 +306,13 @@ class StateSyncMessage(BaseProtocolMessage):
     web_speech_preview: bool = Field(
         default=False,
         description="True when the browser's Web Speech preview (which sends audio to the browser vendor) may be used",
+    )
+    hands_free: bool = Field(
+        default=True,
+        description=(
+            "True when the server's speech detector may interrupt the agent and start a turn; false when only Speak does. "
+            "The same for every tab"
+        ),
     )
 
 
@@ -551,6 +568,9 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
 
         if msg_type in ("voice_start", "voicestart"):
             return VoiceStartMessage.model_validate({"mode": payload.get("mode", "ptt")})
+
+        if msg_type in ("set_hands_free", "sethandsfree"):
+            return SetHandsFreeMessage.model_validate({"enabled": payload.get("enabled")})
 
         if msg_type in ("set_cadence", "setcadence"):
             return SetCadenceMessage.model_validate({"cadence": payload.get("cadence", 1.0)})

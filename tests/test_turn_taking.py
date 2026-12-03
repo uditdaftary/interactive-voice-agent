@@ -649,3 +649,115 @@ async def test_a_barge_in_from_another_thread_raises_before_changing_anything() 
         await asyncio.to_thread(manager.trigger_barge_in)
 
     assert manager.state == "PAUSED" and manager.generation == 0
+
+
+# --- hands-free off: only Speak segments --------------------------------------------------------------------------------
+
+
+def read_counting_vad_until(ws: Any, predicate: Callable[[dict[str, Any]], bool]) -> int:
+    """Read until `predicate` holds, and return how many `vad_event` messages went by."""
+    meter = 0
+    for _ in range(2000):
+        message: dict[str, Any] = ws.receive_json()
+        if message["type"] == "vad_event":
+            meter += 1
+        if predicate(message):
+            return meter
+    raise AssertionError("no matching message within 2000 messages")
+
+
+def hands_free_off(message: dict[str, Any]) -> bool:
+    return message["type"] == "state_sync" and message["hands_free"] is False
+
+
+def test_hands_free_off_speech_over_the_agent_does_not_barge_in_and_the_meter_still_moves() -> None:
+    manager = ConnectionManager()
+    engine = MagicMock()
+    app = create_app(connection_manager=manager, narration_engine=engine)
+    rest_in(manager, "NARRATING")
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["hands_free"] is True  # the default
+        ws.send_json({"type": "set_hands_free", "enabled": False})
+        read_until(ws, hands_free_off)
+        ws.send_bytes(tone(0.6))  # speech over the narration
+        ws.send_bytes(silence(1.5))
+        ws.send_json({"type": "set_cadence", "cadence": 1.3})
+        meter = read_counting_vad_until(ws, lambda m: m["type"] == "state_sync" and m["cadence"] == 1.3)
+
+        assert meter > 0  # the detector still runs, so the HUD meter moves
+        assert manager.state == "NARRATING" and manager.generation == 0  # and decides nothing
+    engine.ask.assert_not_called()
+
+
+def test_hands_free_off_the_followup_window_does_not_start_a_turn() -> None:
+    manager = ConnectionManager()
+    stt = FakeStt("what is arasaka")
+    manager.stt_engine = stt
+    engine = MagicMock()
+    app = create_app(connection_manager=manager, narration_engine=engine)
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "set_hands_free", "enabled": False})
+        read_until(ws, hands_free_off)
+        client.portal.call(manager.session.enter_listening, "followup")  # a window is open, with nothing held
+        read_until(ws, listening)
+        ws.send_bytes(tone(0.4))
+        ws.send_bytes(silence(1.5))
+        ws.send_json({"type": "set_cadence", "cadence": 1.3})
+        read_until(ws, lambda m: m["type"] == "state_sync" and m["cadence"] == 1.3)
+
+        assert stt.calls == [] and not manager.accumulator.is_speaking  # the speech was not taken as a turn
+        client.portal.call(manager.session.transition, "PAUSED", "test over")  # stops the deadline timer
+
+    engine.ask.assert_not_called()
+
+
+def test_speak_still_works_with_hands_free_off_and_a_pause_does_not_end_it() -> None:
+    manager = ConnectionManager()
+    stt = FakeStt("what is arasaka")
+    manager.stt_engine = stt
+    engine = MagicMock()
+    app = create_app(connection_manager=manager, narration_engine=engine)
+    rest_in(manager, "NARRATING")
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "set_hands_free", "enabled": False})
+        read_until(ws, hands_free_off)
+        ws.send_json({"type": "voice_start", "mode": "ptt"})
+        read_until(ws, lambda m: m["type"] == "barge_in")  # Speak interrupts the agent itself
+        read_until(ws, listening)
+        ws.send_bytes(tone(0.3))
+        ws.send_bytes(silence(2.0))  # longer than the turn end: only Stop ends a held turn
+        ws.send_bytes(tone(0.3))
+        ws.send_json({"type": "voice_end"})
+        assert wait_until(lambda: engine.ask.called)
+
+    engine.ask.assert_called_once_with("what is arasaka")
+    assert stt.calls == [len(tone(0.3)) * 2 + len(silence(2.0))]  # everything since the press, in one recognition
+
+
+def test_every_tab_shows_the_hands_free_setting_the_server_holds() -> None:
+    manager = ConnectionManager()
+    app = create_app(connection_manager=manager, narration_engine=MagicMock())
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as first:
+        first.receive_json()
+        with client.websocket_connect("/ws") as second:
+            second.receive_json()
+            first.send_json({"type": "set_hands_free", "enabled": False})
+            assert read_until(first, hands_free_off)["hands_free"] is False
+            assert read_until(second, hands_free_off)["hands_free"] is False
+        with client.websocket_connect("/ws") as third:
+            assert third.receive_json()["hands_free"] is False  # a tab that joins later is told at once
+
+
+def test_set_hands_free_needs_a_real_boolean() -> None:
+    from voice_agent.server.schemas import InvalidClientMessage, SetHandsFreeMessage, parse_client_message
+
+    assert parse_client_message({"type": "set_hands_free", "enabled": False}) == SetHandsFreeMessage(enabled=False)
+    for bad in ({"type": "set_hands_free"}, {"type": "set_hands_free", "enabled": "yes"}, {"type": "set_hands_free", "enabled": 1}):
+        with pytest.raises(InvalidClientMessage):
+            parse_client_message(bad)

@@ -24,6 +24,7 @@ from voice_agent.server.schemas import (
     QueryInterruptionMessage,
     SelectVoiceMessage,
     SetCadenceMessage,
+    SetHandsFreeMessage,
     SetMicSourceMessage,
     UpdateLLMConfigMessage,
     InvalidClientMessage,
@@ -222,6 +223,12 @@ async def handle_client_text_message(
             return
         # In order with the audio sent before it, so the recording starts at the press and not before.
         await _in_audio_order(websocket, manager, lambda: _start_held_turn(websocket, manager))
+
+    elif isinstance(msg, SetHandsFreeMessage):
+        if not _owns_microphone(manager, websocket, "set_hands_free"):
+            return
+        manager.set_hands_free(msg.enabled)
+        await manager.broadcast_state()
 
     elif isinstance(msg, SetCadenceMessage):
         manager.set_cadence(msg.cadence)

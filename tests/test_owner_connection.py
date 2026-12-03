@@ -289,3 +289,20 @@ async def test_a_voice_end_still_waiting_when_the_microphone_moves_does_not_end_
     manager.session.transition("PAUSED", "test over")
     await hub.close()
     await manager.tasks.cancel_all()
+
+
+async def test_set_hands_free_from_a_tab_that_does_not_own_the_microphone_is_dropped_with_one_line(caplog: pytest.LogCaptureFixture) -> None:
+    manager = ConnectionManager()
+    owner, other = await tabs(manager, 2)
+
+    with caplog.at_level(logging.INFO, logger="voice_agent.server.connection_manager"):
+        await say(manager, other, {"type": "set_hands_free", "enabled": False})
+        await say(manager, other, {"type": "set_hands_free", "enabled": False})
+    assert manager.hands_free is True  # the setting did not change
+
+    lines = [record for record in caplog.records if "not the microphone owner" in record.getMessage()]
+    assert len(lines) == 1 and "set_hands_free" in lines[0].getMessage()
+
+    await say(manager, owner, {"type": "set_hands_free", "enabled": False})
+    assert manager.hands_free is False
+    assert owner.messages("state_sync")[-1]["hands_free"] is False and other.messages("state_sync")[-1]["hands_free"] is False

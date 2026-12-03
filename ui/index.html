@@ -200,7 +200,7 @@
               </span>
             </button>
 
-            <button type="button" class="btn" id="btn-handsfree-toggle" onclick="toggleHandsFree()" title="Hands-free: the server hears your microphone and starts a turn when you speak. Off stops sending it, except while you hold Speak.">
+            <button type="button" class="btn" id="btn-handsfree-toggle" onclick="toggleHandsFree()" title="Hands-free: the server starts a turn when it hears you speak, and speech over the agent interrupts it. Off, only Speak does. This holds for either microphone.">
               <span id="handsfree-label" style="font-size:11.5px;">Hands-free: on</span>
               <span class="tab">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle id="handsfree-dot" cx="8" cy="8" r="4" fill="var(--high)"/><circle cx="8" cy="8" r="6"/></svg>
@@ -805,13 +805,18 @@
   // --- DIRECT MICROPHONE BARGE-IN & SPEECH RECOGNITION ---
   let speechRecognizer = null;
   let isVoiceListening = false;
-  // The page's microphone toggle. On, the page streams the microphone and the server decides when a turn starts (and
-  // barges in) and when it ends. Off, nothing is sent except between a push-to-talk press and its stop. The page holds
-  // no speech detector of its own.
+  // Hands-free is the server's setting, and every state_sync carries it, so every tab shows the same toggle. The page
+  // streams the microphone while it is the browser source and holds no speech detector of its own: the server decides
+  // when a turn starts, when it barges in and when it ends. With hands-free off it still hears the audio (the meter moves)
+  // but acts only on Speak.
   let handsFreeEnabled = true;
 
-  function micShouldStream() {
-    return handsFreeEnabled || isVoiceListening;
+  function showHandsFree(enabled) {
+    handsFreeEnabled = enabled;
+    const label = document.getElementById('handsfree-label');
+    if (label) label.textContent = enabled ? 'Hands-free: on' : 'Hands-free: off';
+    const dot = document.getElementById('handsfree-dot');
+    if (dot) dot.style.display = enabled ? '' : 'none';
   }
 
   function unlockAudioPlayback() {
@@ -833,13 +838,14 @@
   }
 
   function toggleHandsFree() {
-    handsFreeEnabled = !handsFreeEnabled;
-    const label = document.getElementById('handsfree-label');
-    if (label) label.textContent = handsFreeEnabled ? 'Hands-free: on' : 'Hands-free: off';
-    const dot = document.getElementById('handsfree-dot');
-    if (dot) dot.style.display = handsFreeEnabled ? '' : 'none';
-    // Turning it on points the server at this tab's microphone, which also takes the audio over from another tab.
-    if (handsFreeEnabled) switchMicSource('browser');
+    if (!requireConnection()) return;
+    // Only the tab that holds the microphone may change the setting, so a tab that does not asks for it first, as Speak
+    // does. The server handles the two messages in the order they are sent, and answers with a state_sync that every
+    // tab shows; the toggle changes only when that arrives.
+    if (!wsClient.isMicOwner) {
+      wsClient.send({ type: 'set_mic_source', source: 'browser' });
+    }
+    wsClient.send({ type: 'set_hands_free', enabled: !handsFreeEnabled });
   }
 
   // The browser's own speech recognition is an online service: Chrome sends the audio to a third party. It runs only
@@ -1844,6 +1850,9 @@
       if (msg.mic_source) {
         switchMicSource(msg.mic_source, false);
       }
+      if (msg.hands_free !== undefined) {
+        showHandsFree(msg.hands_free);
+      }
       if (msg.cadence !== undefined) {
         setCadence(msg.cadence, null, false);
       }
@@ -2004,7 +2013,7 @@
         const source = this.audioContext.createMediaStreamSource(this.micStream);
         this.micProcessor = this.audioContext.createScriptProcessor(2048, 1, 1);
         this.micProcessor.onaudioprocess = (e) => {
-          if (!this.isConnected || this.micSource !== 'browser' || !micShouldStream()) return;
+          if (!this.isConnected || this.micSource !== 'browser') return;
           const input = e.inputBuffer.getChannelData(0);
 
           // Downsample input from native sample rate to 16,000 Hz using continuous phase interpolation
