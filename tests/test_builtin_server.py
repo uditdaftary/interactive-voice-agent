@@ -7,6 +7,8 @@ starting a process.
 """
 
 import asyncio
+import os
+import re
 import socket
 import threading
 import time
@@ -404,6 +406,64 @@ async def test_a_child_that_dies_right_after_answering_the_warm_up_never_reaches
     assert "ok" not in seen
     assert server.api_key is None
     assert server.base_url is None
+
+
+# ----------------------------------------------------------------------- one log file per spawn
+
+
+def open_log(server: BuiltinServer, text: str = "") -> Path:
+    handle = server._open_log()
+    handle.write(text.encode())
+    handle.close()
+    assert server._log_path is not None
+    return server._log_path
+
+
+def test_every_spawn_gets_its_own_log_and_only_the_newest_three_are_kept(root: Path, manifest: Manifest) -> None:
+    (root / "notes.log").write_text("not ours")
+    server = make_server(root, manifest)
+    paths: list[Path] = []
+    for age in range(5):
+        paths.append(open_log(server, f"spawn {age}"))
+        os.utime(paths[-1], (1_000_000 + age, 1_000_000 + age))  # older than the next, whatever the clock says
+
+    assert len(set(paths)) == 5
+    assert all(re.fullmatch(r"llama-server-\d{8}-\d{6}-\w+\.log", path.name) for path in paths)
+    assert sorted(path.name for path in root.glob("llama-server-*.log")) == sorted(path.name for path in paths[2:])
+    assert (root / "notes.log").read_text() == "not ours"  # only its own kind of file is removed
+
+
+def test_a_restart_does_not_erase_the_log_of_the_crash_before_it(root: Path, manifest: Manifest) -> None:
+    server = make_server(root, manifest)
+    crashed = open_log(server, "the reason it crashed")
+
+    restarted = open_log(server, "starting again")
+
+    assert restarted != crashed
+    assert crashed.read_text() == "the reason it crashed"
+
+
+def test_two_copies_in_one_folder_never_read_each_others_port(root: Path, manifest: Manifest) -> None:
+    first, second = make_server(root, manifest), make_server(root, manifest)
+    open_log(first, "srv  server_on_li: listening on http://127.0.0.1:1111\n")
+    open_log(second)  # started later, and its child has not said anything yet
+
+    assert first._announced_port() == 1111
+    assert second._announced_port() is None
+
+
+async def test_without_a_logs_folder_the_temp_log_goes_when_the_server_is_started_again_or_stopped(
+    root: Path, manifest: Manifest
+) -> None:
+    server = make_server(root, manifest, log_dir=root / "no-such-folder")
+    first = open_log(server, "first")
+    assert server._log_is_temp and first.is_file()
+
+    second = open_log(server, "second")  # a restart
+    assert not first.exists() and second.is_file()
+
+    await server.stop()
+    assert not second.exists()
 
 
 # ------------------------------------------------------------ restart policy, no processes

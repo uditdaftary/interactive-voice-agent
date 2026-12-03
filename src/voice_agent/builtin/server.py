@@ -52,6 +52,7 @@ STOP_GRACE_S = 5.0
 KILL_WAIT_S = 5.0
 RESTART_BACKOFF_S = (1.0, 2.0, 4.0)  # one restart per entry: at most three per window
 RESTART_WINDOW_S = 600.0
+LOGS_KEPT = 3  # per-spawn log files kept in logs/, the newest
 WARM_UP_PROMPT = "Hello"  # fixed text: the warm-up never carries anything the user said
 # subprocess.CREATE_NO_WINDOW exists on Windows only. Getting it by name keeps mypy happy on every platform.
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -111,6 +112,7 @@ class BuiltinServer:
         self._clock = clock
         self._process: subprocess.Popen[bytes] | None = None
         self._log_path: Path | None = None
+        self._log_is_temp = False  # a temp file is deleted when its server stops or is restarted; one in logs/ is pruned
         self._watch: asyncio.Task[None] | None = None
         self._started = False
         self._stopped = False
@@ -344,6 +346,7 @@ class BuiltinServer:
             # Whatever cut the steps above short, the child does not outlive this call.
             if self._process is not None:
                 self._reap(self._process)
+            self._discard_temp_log()
             self._set("stopped")
 
     # ----------------------------------------------------------------- helpers
@@ -378,14 +381,47 @@ class BuiltinServer:
             log_file.close()  # the child holds its own handle
 
     def _open_log(self) -> IO[bytes]:
-        """The file the server writes to: `logs/llama-server.log` under the root when that folder exists, else a temp file."""
+        """A new file for this spawn alone: `logs/llama-server-<time>-<random>.log` under the root when that folder exists
+        (the newest three are kept), else a temp file that is deleted when the server stops or is started again.
+
+        Nothing else writes it, so the port read from it is this child's own, a restart does not erase the log of the
+        crash before it, and two copies of the app in one folder do not share a file."""
+        self._discard_temp_log()
         directory = self._log_dir if self._log_dir is not None else (self._root or repo_root()) / "logs"
         if directory.is_dir():
-            self._log_path = directory / "llama-server.log"
-            return self._log_path.open("wb")
+            handle = tempfile.NamedTemporaryFile(
+                dir=directory, prefix=time.strftime("llama-server-%Y%m%d-%H%M%S-"), suffix=".log", delete=False
+            )
+            self._log_path, self._log_is_temp = Path(handle.name), False
+            self._prune_logs(directory)
+            return handle
         handle = tempfile.NamedTemporaryFile(prefix="llama-server-", suffix=".log", delete=False)
-        self._log_path = Path(handle.name)
+        self._log_path, self._log_is_temp = Path(handle.name), True
         return handle
+
+    def _prune_logs(self, directory: Path) -> None:
+        try:
+            others = sorted(
+                (path for path in directory.glob("llama-server-*.log") if path != self._log_path),
+                key=lambda path: (path.stat().st_mtime, path.name),
+                reverse=True,
+            )
+        except OSError as exc:
+            logger.debug("built-in server: could not list old logs: %s", exc)
+            return
+        for old in others[LOGS_KEPT - 1 :]:  # this spawn's own file is the newest of the kept ones
+            try:
+                old.unlink(missing_ok=True)
+            except OSError as exc:  # another copy of the app may still have it open (Windows)
+                logger.debug("built-in server: could not remove an old log: %s", exc)
+
+    def _discard_temp_log(self) -> None:
+        if self._log_is_temp and self._log_path is not None:
+            try:
+                self._log_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("built-in server: could not remove its temp log: %s", exc)
+            self._log_path, self._log_is_temp = None, False
 
     def _exit_detail(self, code: int | None) -> str:
         """The exit code and the last line the server wrote. At the server's log level that line holds no request text."""
