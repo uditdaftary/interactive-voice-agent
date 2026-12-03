@@ -5,6 +5,7 @@ and raw binary audio frames.
 """
 
 import asyncio
+import functools
 import time
 from typing import Any, Callable, Mapping, Optional
 import logging
@@ -15,6 +16,7 @@ from voice_agent.server.connection_manager import (
     ConnectionManager,
     default_connection_manager,
 )
+from voice_agent.orchestrator.state_machine import SessionState
 from voice_agent.server.security import origin_allowed
 from voice_agent.stt.accumulator import MAX_UTTERANCE_S
 from voice_agent.stt.backends import STT_UNAVAILABLE, Transcript, stt_status
@@ -97,6 +99,15 @@ def submit_turn(
     )
 
 
+def _decode_if_current(session: SessionState, turn: int, active: Any, utterance: bytes) -> Optional[Transcript]:
+    """Runs on the STT thread, once the decoder is free: None, without decoding, when `turn` is no longer the turn
+    being listened to (a newer barge-in, a pause, a typed question). A decode that has started is not interrupted."""
+    if session.turn_id != turn or session.state not in LISTENING_STATES:
+        return None
+    transcript: Transcript = active.transcribe(utterance, SAMPLE_RATE)
+    return transcript
+
+
 async def _transcribe(
     app: Any,
     manager: ConnectionManager,
@@ -112,7 +123,10 @@ async def _transcribe(
     try:
         try:
             active = stt_engine if stt_engine else await _ensure_stt_engine(app)
-            transcript = await asyncio.to_thread(active.transcribe, utterance, SAMPLE_RATE)
+            decode = functools.partial(_decode_if_current, manager.session, turn, active, utterance)
+            transcript = await asyncio.get_running_loop().run_in_executor(manager.stt_executor, decode)
+            if transcript is None:
+                return  # abandoned while it waited its turn on the decoder; whoever moved on has the session
         except Exception:  # noqa: BLE001  # logged with its traceback; the user hears "I didn't catch that"
             logger.exception("STT transcription failed; treating the utterance as unrecognized")
             transcript = Transcript("", STT_UNAVAILABLE)

@@ -200,6 +200,7 @@ async def lifespan(app: FastAPI):
     manager: Optional[ConnectionManager] = getattr(app.state, "connection_manager", None)
     if manager is not None:
         await manager.tasks.cancel_all()
+        manager.shutdown_stt_executor()
         await manager.disconnect_all()
 
 

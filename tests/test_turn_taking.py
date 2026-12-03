@@ -288,8 +288,8 @@ async def test_an_abandoned_transcription_does_not_lift_the_new_turns_suspension
 
     manager.trigger_barge_in()  # a newer turn: the first transcription is cancelled
     submit(manager, engine, second)
+    first.release.set()  # the decoder was busy with the first; the newer turn's decode starts when it is free
     await second.wait_started()
-    first.release.set()
     await asyncio.sleep(0.09)  # three deadlines; the cancelled task has cleaned up by now
 
     assert manager.state == "LISTENING"  # the second turn's clock is still stopped

@@ -108,6 +108,7 @@ class ConnectionManager:
         # STT & Speech Turn-taking
         self._stt_engine: Optional[Any] = stt_engine
         self._accumulator: Optional[Any] = accumulator
+        self._stt_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
         # Optional callbacks for DSP / Orchestrator integration
         self._audio_sink: Optional[Callable[[bytes], Any]] = None
@@ -287,6 +288,21 @@ class ConnectionManager:
                 cb(source)
             except Exception:  # noqa: BLE001  # one failing listener must not stop the others
                 logger.exception("Error executing mic_source_change_callback")
+
+    @property
+    def stt_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        """The one thread microphone turns are transcribed on. A second decode would only compete with the first for
+        the same cores while the user has moved on, so turns queue behind each other and the newest is answered.
+        Built on first use; uploads use the default executor."""
+        if self._stt_executor is None:
+            self._stt_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+        return self._stt_executor
+
+    def shutdown_stt_executor(self) -> None:
+        """Drop the decodes still waiting and let the running one finish on its own; nothing waits for it."""
+        executor, self._stt_executor = self._stt_executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def attach_hub(self, hub: "AudioHub") -> None:
         """Make `hub` the microphone consumer: it learns of every owner change, which ends the old owner's audio."""
