@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from voice_agent.audio.hub import MicSource
 from voice_agent.builtin.manifest import load_manifest
 from voice_agent.orchestrator.state_machine import SessionStateName
 from voice_agent.settings import PROVIDER_NAME_PATTERN
@@ -32,7 +33,6 @@ MAX_QUERY_CHARS = 2000
 # The HUD's default "builtin" provider sends this placeholder instead of a URL (removed with that provider in S3.1).
 BUILTIN_ENDPOINT = "in-process"
 
-MicSource = Literal["browser", "host"]
 PlaybackAction = Literal["resume", "start", "pause", "stop", "next", "prev"]
 
 _HTTP_URL = TypeAdapter(AnyHttpUrl)

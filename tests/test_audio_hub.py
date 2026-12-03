@@ -11,11 +11,12 @@ import pytest
 
 from fakes import FakeDriver, FakeInputStream, RecordingSocket
 from voice_agent.audio import hybrid
-from voice_agent.audio.hub import FRAME_SAMPLES, QUEUE_BOUND, AudioHub, normalize_audio, to_pcm16
+from voice_agent.audio.hub import QUEUE_BOUND, AudioHub, normalize_audio, to_pcm16
 from voice_agent.orchestrator.state_machine import SessionState
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.settings import Settings
 from voice_agent.stt.accumulator import SpeechTurnAccumulator
+from voice_agent.vad.energy_vad import VAD_FRAME_SAMPLES as FRAME_SAMPLES
 
 FRAME_BYTES = FRAME_SAMPLES * 2
 
@@ -853,3 +854,16 @@ async def test_a_switch_in_the_middle_of_a_turn_drops_the_half_turn_of_the_old_s
     assert rig.manager.accumulator.flush() is None
     assert rig.manager.accumulator._pre_roll_buffer == []  # the old source's lead-in goes with it
     await finish(rig)
+
+
+def test_each_shared_constant_has_one_definition() -> None:
+    """The frame size, the microphone sources and the listening states are defined once and imported where used."""
+    from typing import get_args
+
+    from voice_agent.audio import hub as hub_module
+    from voice_agent.orchestrator import state_machine
+    from voice_agent.server import connection_manager, schemas
+
+    assert FRAME_SAMPLES == 480 and not hasattr(hub_module, "FRAME_SAMPLES") and not hasattr(hybrid, "BLOCK_SAMPLES")
+    assert schemas.MicSource is hub_module.MicSource and hub_module.MIC_SOURCES == get_args(schemas.MicSource)
+    assert connection_manager.LISTENING_STATES is state_machine.LISTENING_STATES

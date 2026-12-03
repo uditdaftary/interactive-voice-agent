@@ -19,12 +19,13 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_args
 
 import numpy as np
 
 from voice_agent.audio.hybrid import HybridMicrophoneBridge
-from voice_agent.vad.energy_vad import VAD_FRAME_MS, VAD_SAMPLE_RATE, VoiceActivityDetector
+from voice_agent.orchestrator.state_machine import LISTENING_STATES
+from voice_agent.vad.energy_vad import VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE, VoiceActivityDetector
 
 if TYPE_CHECKING:
     from voice_agent.server.connection_manager import ConnectionManager
@@ -32,14 +33,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-FRAME_SAMPLES = VAD_SAMPLE_RATE * VAD_FRAME_MS // 1000  # 480
 # Chunks, not frames: a browser chunk is about 43 ms and a host block 30 ms, so this is 6 to 9 seconds of audio.
 QUEUE_BOUND = 200
 # The HUD meter needs no more than this: at most 10 `vad_event` messages a second.
 VAD_EVENT_INTERVAL_S = 0.1
 # A problem that repeats on every chunk is logged this often, at most.
 REPEAT_LOG_INTERVAL_S = 60.0
-MIC_SOURCES = ("browser", "host")
+# The microphones the hub can listen to. The client protocol's `set_mic_source` takes its values from this type.
+MicSource = Literal["browser", "host"]
+MIC_SOURCES: tuple[str, ...] = get_args(MicSource)
 MAX_ERROR_DETAIL_CHARS = 200
 
 
@@ -356,15 +358,15 @@ class AudioHub:
         if samples.size == 0:
             return
         self._fifo = np.concatenate([self._fifo, samples]) if self._fifo.size else samples
-        while self._fifo.size >= FRAME_SAMPLES:
-            frame, self._fifo = self._fifo[:FRAME_SAMPLES], self._fifo[FRAME_SAMPLES:]
+        while self._fifo.size >= VAD_FRAME_SAMPLES:
+            frame, self._fifo = self._fifo[:VAD_FRAME_SAMPLES], self._fifo[VAD_FRAME_SAMPLES:]
             self._take_frame(frame)
 
     def _flush_partial_frame(self) -> None:
         """The audio short of a whole frame, when a turn is being held: it is the last of what the user said."""
         rest, self._fifo = self._fifo, np.empty(0, dtype=np.float32)
         session = self._manager.session
-        if rest.size and session.state == "LISTENING" and not session.turn_claimed and session.deadline_held:
+        if rest.size and session.state in LISTENING_STATES and not session.turn_claimed and session.deadline_held:
             accumulator = self._manager.accumulator
             accumulator.arm()
             accumulator.feed(to_pcm16(rest), False, end_on_silence=False)
@@ -385,7 +387,7 @@ class AudioHub:
 
         pcm = to_pcm16(frame)
         accumulator = manager.accumulator
-        if session.state == "LISTENING" and not session.turn_claimed:
+        if session.state in LISTENING_STATES and not session.turn_claimed:
             accumulator.arm()
             utterance = accumulator.feed(
                 pcm,

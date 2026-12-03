@@ -78,6 +78,8 @@ class AgentStateMachine:
 
 
 SessionStateName = Literal["NARRATING", "PAUSED", "LISTENING", "REPLYING"]
+# Session states in which microphone audio is recorded as a user turn.
+LISTENING_STATES: frozenset[SessionStateName] = frozenset({"LISTENING"})
 
 # Edges that hold in every situation. LISTENING and REPLYING may also go to `resume_to`, which varies.
 _FIXED_EDGES: dict[SessionStateName, frozenset[SessionStateName]] = {

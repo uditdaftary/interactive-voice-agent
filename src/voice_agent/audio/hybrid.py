@@ -11,11 +11,9 @@ from typing import Any, Optional
 
 import numpy as np
 
-from voice_agent.vad.energy_vad import VAD_FRAME_MS, VAD_SAMPLE_RATE
+from voice_agent.vad.energy_vad import VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
-
-BLOCK_SAMPLES = VAD_SAMPLE_RATE * VAD_FRAME_MS // 1000
 
 
 def _sounddevice_input_stream(**kwargs: Any) -> Any:
@@ -52,7 +50,7 @@ class HybridMicrophoneBridge:
 
         factory = self._stream_factory or _sounddevice_input_stream
         stream = factory(
-            samplerate=VAD_SAMPLE_RATE, channels=1, dtype="int16", blocksize=BLOCK_SAMPLES, callback=callback
+            samplerate=VAD_SAMPLE_RATE, channels=1, dtype="int16", blocksize=VAD_FRAME_SAMPLES, callback=callback
         )
         try:
             stream.start()

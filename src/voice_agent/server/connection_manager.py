@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from voice_agent.orchestrator.state_machine import SessionState, SessionStateName
+from voice_agent.orchestrator.state_machine import LISTENING_STATES, SessionState, SessionStateName
 from voice_agent.server.playback import PlaybackTracker
 from voice_agent.server.schemas import (
     AudioSegmentMessage,
@@ -35,9 +35,6 @@ logger = logging.getLogger(__name__)
 
 # A client that cannot take a frame within this long is dropped rather than holding up every broadcast.
 SEND_TIMEOUT_S = 2.0
-
-# Session states in which microphone audio is recorded as a user turn.
-LISTENING_STATES = frozenset({"LISTENING"})
 
 
 @dataclass(frozen=True)

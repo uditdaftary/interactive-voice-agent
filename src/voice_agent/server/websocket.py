@@ -11,12 +11,8 @@ from typing import Any, Callable, Mapping, Optional
 import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from voice_agent.server.connection_manager import (
-    LISTENING_STATES,
-    ConnectionManager,
-    default_connection_manager,
-)
-from voice_agent.orchestrator.state_machine import SessionState
+from voice_agent.server.connection_manager import ConnectionManager, default_connection_manager
+from voice_agent.orchestrator.state_machine import LISTENING_STATES, SessionState
 from voice_agent.server.security import origin_allowed
 from voice_agent.stt.accumulator import MAX_UTTERANCE_S
 from voice_agent.stt.backends import STT_UNAVAILABLE, Transcript, stt_status

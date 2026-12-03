@@ -20,6 +20,7 @@ except ImportError:
 # The detector judges 16 kHz audio in frames of this length: the settings count turn-end silence and onset in them.
 VAD_SAMPLE_RATE = 16000
 VAD_FRAME_MS = 30
+VAD_FRAME_SAMPLES = VAD_SAMPLE_RATE * VAD_FRAME_MS // 1000  # 480: what the host stream's blocks and the hub's frames hold
 
 
 class VoiceActivityDetector:
