@@ -1,10 +1,6 @@
 """Local speech-to-text worker: Moonshine Tiny (English, MIT) through sherpa-onnx, on the CPU.
 
-With --kind it loads one of the optional multilingual packs instead (bridge/speech-language.mjs LOCAL_PACKS): `nemo-transducer`
-(NVIDIA Parakeet TDT 0.6B v3 int8: ru, uk, pl, cs, hu, de, fr, es, it, pt) or `sense-voice` (SenseVoice Small int8: zh, ja, ko). The
-protocol, the sound gate and the refusal of words that are not speech are the same for every kind; docs/LOCAL_STT.md, "Other languages".
-
-Started by bridge/local-stt.mjs only while a text provider needs the microphone. It speaks JSON lines on
+MoonshineBackend (stt/backends.py) starts this worker on the first utterance and keeps it running. It speaks JSON lines on
 stdin/stdout (one object per line) and never touches the network:
 
     in   {"op":"begin","id":"r1"}                         start a recording (drops any earlier one)
@@ -12,7 +8,7 @@ stdin/stdout (one object per line) and never touches the network:
          {"op":"partial","id":"r1"}                       decode what has been heard so far (live words)
          {"op":"finish","id":"r1"}                        decode everything and end the recording
          {"op":"cancel","id":"r1"} / {"op":"quit"}
-         {"op":"priority","level":"high"}                 take high priority for good (a worker started at normal while the game's title screen was up)
+         {"op":"priority","level":"high"}                 take high priority for good (a worker started at normal is raised; nothing in this repository sends it)
     out  {"type":"ready","engine":"moonshine-tiny-en-int8","threads":1,"loadMs":1800}
          {"type":"partial","id":"r1","text":"hey judy","ms":90}
          {"type":"final","id":"r1","text":"Hey Judy, ...","ms":210,"seconds":4.6,"speech":true,"reused":false,"cpuMs":5400}
@@ -55,12 +51,7 @@ from voice_agent.stt.speech_judge import (  # noqa: E402
 
 ENGINE = "moonshine-tiny-en-int8"
 MODEL_FILES = ("preprocess.onnx", "encode.int8.onnx", "uncached_decode.int8.onnx", "cached_decode.int8.onnx", "tokens.txt")
-PACK_FILES = {
-    "nemo-transducer": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
-    "sense-voice": ("model.int8.onnx", "tokens.txt"),
-}
-KINDS = ("moonshine",) + tuple(PACK_FILES)
-MAX_SECONDS = 60          # a recording is cut here (the game finishes one at 30 s)
+MAX_SECONDS = 60          # a recording is cut here
 PARTIAL_WINDOW = 8.0      # seconds decoded for a partial, newest audio only
 SEGMENT_TARGET = 18.0     # a longer final decode is split at the quietest point near here
 SEGMENT_LIMIT = 24.0
@@ -91,13 +82,13 @@ def send(payload: dict) -> None:
     sys.stdout.flush()
 
 
-# "high" is HIGH_PRIORITY_CLASS (never REALTIME): the bridge asks for it unless the player chose otherwise (docs/PROCESS_PRIORITY.md).
+# "high" is HIGH_PRIORITY_CLASS (never REALTIME): the priority op asks for it, and only a worker started at normal is raised.
 PRIORITY_CLASSES = {"normal": 0x00000020, "below": 0x00004000, "idle": 0x00000040, "high": 0x00000080}
 
 
 def lower_priority(level: str = "below") -> None:
-    """The worker's own priority: below normal on Windows (best effort) so a decode never competes with the game's threads, or high when the bridge asks for it
-    (the speech of V is on the path to the reply). "normal" changes nothing."""
+    """The worker's own priority: below normal on Windows (best effort) so a decode does not compete with other work on the machine,
+    or high when asked. "normal" changes nothing."""
     try:
         if level == "normal":
             return
@@ -114,11 +105,11 @@ def lower_priority(level: str = "below") -> None:
 
 
 class PriorityGate:
-    """The recording being decoded is a player waiting: from `begin` until `hold` seconds after the last message the worker runs at
-    normal priority (Windows only: a raised nice value needs privileges elsewhere), and goes back to `base` while it waits for
-    the next recording. A game that keeps every core busy starves a below-normal decode for seconds, which is the wait after the
-    key is let go. Two system calls per recording, nothing per frame. With --priority normal or high it never changes anything
-    (high is the bridge's default: the worker is high from its start and for good, an idle one costs nothing)."""
+    """The recording being decoded is one a user is waiting for: from `begin` until `hold` seconds after the last message the worker
+    runs at normal priority (Windows only: a raised nice value needs privileges elsewhere), and goes back to `base` while it waits
+    for the next recording. Other busy work on the machine can starve a below-normal decode for seconds, which is the wait after
+    the user stops speaking. Two system calls per recording, nothing per frame. With --priority normal or high it never changes
+    anything (a worker started at high stays high, and an idle one costs nothing)."""
 
     def __init__(self, base="below", hold=3.0, clock=time.monotonic, apply=None):
         self.base, self.hold, self.clock = base, hold, clock
@@ -137,8 +128,8 @@ class PriorityGate:
             self.raised = False
 
     def rebase(self, level):
-        """The bridge raises a worker it started at normal (the game's title screen was up, docs/PROCESS_PRIORITY.md "Start-up") to high for good. Only normal -> high is
-        taken: a worker the player set to below normal or idle is not touched. Returns True when the base is now high."""
+        """Raises a worker started at normal to high for good, on the priority op. Only normal -> high is taken: a worker the user
+        set to below normal or idle is not touched. Returns True when the base is now high."""
         if level != "high" or self.base != "normal":
             return self.base == "high"
         if not self.apply("high"):
@@ -193,7 +184,7 @@ def speech_groups(samples, merge_frames=MERGE_FRAMES):
 
     Moonshine returns NO text, or only a fragment, for speech that sits among a second or more of quiet, and a key click or breath
     right before the words upsets it too (measured: 29 of 36 synthetic clips empty at 1.5 s of leading quiet; click, 8 s of quiet,
-    then the words: the live decode of the newest 8 s read them, the decode of the whole recording came back empty). A player
+    then the words: the live decode of the newest 8 s read them, the decode of the whole recording came back empty). A user
     presses the key (a click in the microphone), thinks, and speaks. So every run of 3 frames above the gate is sound, sounds less
     than `merge_frames` apart belong together, and each group is decoded on its own, never with the long quiet between groups.
     """
@@ -233,43 +224,20 @@ def tidy(text: str) -> str:
 
 
 class Engine:
-    def __init__(self, model: str, threads: int, kind: str = "moonshine"):
+    def __init__(self, model: str, threads: int):
         import sherpa_onnx
-        self.kind = kind
-        files = MODEL_FILES if kind == "moonshine" else PACK_FILES[kind]
-        for name in files:
+        for name in MODEL_FILES:
             if not os.path.isfile(os.path.join(model, name)):
                 raise FileNotFoundError(f"model file missing: {name}")
         path = lambda name: os.path.join(model, name)  # noqa: E731
-        if kind == "moonshine":
-            self.recognizer = sherpa_onnx.OfflineRecognizer.from_moonshine(
-                preprocessor=path("preprocess.onnx"),
-                encoder=path("encode.int8.onnx"),
-                uncached_decoder=path("uncached_decode.int8.onnx"),
-                cached_decoder=path("cached_decode.int8.onnx"),
-                tokens=path("tokens.txt"),
-                num_threads=threads,
-            )
-        elif kind == "nemo-transducer":
-            # Parakeet TDT: a transducer with automatic language detection over 25 European languages; the feature size is read from the model.
-            self.recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-                encoder=path("encoder.int8.onnx"),
-                decoder=path("decoder.int8.onnx"),
-                joiner=path("joiner.int8.onnx"),
-                tokens=path("tokens.txt"),
-                num_threads=threads,
-                decoding_method="greedy_search",
-                model_type="nemo_transducer",
-            )
-        else:
-            # SenseVoice: zh, en, ja, ko, yue. "auto" picks the language; inverse text normalisation writes numbers as digits.
-            self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-                model=path("model.int8.onnx"),
-                tokens=path("tokens.txt"),
-                num_threads=threads,
-                language="auto",
-                use_itn=True,
-            )
+        self.recognizer = sherpa_onnx.OfflineRecognizer.from_moonshine(
+            preprocessor=path("preprocess.onnx"),
+            encoder=path("encode.int8.onnx"),
+            uncached_decoder=path("uncached_decode.int8.onnx"),
+            cached_decoder=path("cached_decode.int8.onnx"),
+            tokens=path("tokens.txt"),
+            num_threads=threads,
+        )
 
     def read(self, samples):
         """(words, proof, why): the words in a recording or its newest window, each piece of sound decoded on its own (see
@@ -348,7 +316,7 @@ class Worker:
         whole = self.samples()
         samples = whole[-int(PARTIAL_WINDOW * SAMPLE_RATE):]
         if len(samples) < SAMPLE_RATE // 4 or not has_speech(samples):
-            # Nothing to decode yet. Say so: the bridge keeps one live-words decode in flight at a time and would wait for this
+            # Nothing to decode yet. Say so: a caller that asks for live words keeps one decode in flight and would wait for this
             # answer for the rest of the recording (a pause before the first word used to switch the live words off).
             send({"type": "partial", "id": request_id, "text": "", "ms": 0})
             return
@@ -390,7 +358,7 @@ class Worker:
                     # Speech was heard and the live words already read it: an empty full decode must not erase them.
                     log("final decode was empty after speech; used the live words")
                     text, reused = self.last_words, True
-        # What the microphone gave, for the bridge's log (a wrong or dead input shows here). A live decode that stands as the final already
+        # What the microphone gave, for the log (a wrong or dead input shows here). A live decode that stands as the final already
         # measured its sound; anything else measures the recording (about 2 ms per second of audio).
         proof = self.last_proof if reused and self.last_proof else evidence(samples)
         self.id, self.chunks, self.total, self.last_partial, self.last_words = None, [], 0, None, ""
@@ -436,7 +404,6 @@ def settle(batch):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
-    parser.add_argument("--kind", choices=KINDS, default="moonshine")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--priority", choices=sorted(PRIORITY_CLASSES), default="below")
     args = parser.parse_args()
@@ -446,7 +413,7 @@ def main() -> int:
     started = time.perf_counter()
     try:
         import numpy as np
-        engine = Engine(args.model, threads, args.kind)
+        engine = Engine(args.model, threads)
         # The first decode pays for the runtime's one-off set-up; do it before the first recording needs it.
         engine.decode((np.random.default_rng(1).standard_normal(SAMPLE_RATE) * 600).astype(np.int16))
     except Exception as error:  # noqa: BLE001  # any failure loading or warming the engine is reported to the parent as a load failure; the libraries raise their own types
@@ -454,7 +421,7 @@ def main() -> int:
         send({"type": "error", "message": f"load failed: {type(error).__name__}: {error}"})
         return 3
     worker = Worker(engine)
-    send({"type": "ready", "engine": ENGINE if args.kind == "moonshine" else os.path.basename(os.path.normpath(args.model)), "kind": args.kind, "threads": threads, "loadMs": round((time.perf_counter() - started) * 1000)})
+    send({"type": "ready", "engine": ENGINE, "threads": threads, "loadMs": round((time.perf_counter() - started) * 1000)})
     messages: "queue.Queue[dict | None]" = queue.Queue()
     threading.Thread(target=reader, args=(messages,), daemon=True).start()
     gate = PriorityGate(args.priority)

@@ -112,10 +112,19 @@ def test_default_tts_chain_follows_the_engines_own_settings(primary: str, monkey
     assert [backend.name for backend in engine.tts.backends][0] == primary  # type: ignore[attr-defined]  # a ChainedTts
 
 
-async def test_a_chain_with_no_audio_does_not_stop_the_narration(cancel_narration) -> None:
+def test_the_engine_builds_its_chain_from_the_fallback_setting() -> None:
+    settings = replace(Settings.fast(), tts_primary="pyttsx3", tts_fallbacks=())
+
+    engine = NarrationEngine(ConnectionManager(), llm_client=FakeLLM(), settings=settings, search=FakeSearch())
+
+    assert [backend.name for backend in engine.tts.backends] == ["pyttsx3"]  # type: ignore[attr-defined]  # a ChainedTts
+
+
+@pytest.mark.parametrize("names", [["edge", "pyttsx3"], ["pyttsx3"]])
+async def test_a_chain_with_no_audio_does_not_stop_the_narration(names: list[str], cancel_narration) -> None:
     """Every backend failing gives no clip, and the cursor still moves on through the sentences."""
     manager = ConnectionManager()
-    tts = ChainedTts([_Failing("edge"), _Failing("pyttsx3")])
+    tts = ChainedTts([_Failing(name) for name in names])
     engine = NarrationEngine(
         manager, llm_client=FakeLLM(), initial_sentences=["One two.", "Three four."], settings=Settings.fast(), tts=tts,
         search=FakeSearch(),
