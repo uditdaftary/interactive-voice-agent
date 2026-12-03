@@ -4,7 +4,7 @@ Manages active client connections, session state synchronization,
 thread-safe broadcasting, and clean disconnection cleanup without memory leaks.
 """
 
-from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Union
 import asyncio
 import concurrent.futures
 import json
@@ -21,10 +21,15 @@ from voice_agent.server.schemas import (
     AudioStopMessage,
     BargeInEventMessage,
     ErrorMessage,
+    MicErrorMessage,
     StateSyncMessage,
+    VADEventMessage,
 )
 from voice_agent.server.tasks import TaskRegistry
 from voice_agent.settings import Settings
+
+if TYPE_CHECKING:
+    from voice_agent.audio.hub import AudioHub
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +92,8 @@ class ConnectionManager:
 
         # Session defaults
         self._active_voice: str = "david-martinez"
+        # The microphone consumer, once the app has built one; until then a source change is only a setting.
+        self.hub: Optional["AudioHub"] = None
         self._mic_source: str = "browser"
         self._cadence: float = 1.0
         self._sentence_idx: int = 0
@@ -280,6 +287,37 @@ class ConnectionManager:
                 cb(source)
             except Exception:  # noqa: BLE001  # one failing listener must not stop the others
                 logger.exception("Error executing mic_source_change_callback")
+
+    def attach_hub(self, hub: "AudioHub") -> None:
+        """Make `hub` the microphone consumer: it learns of every owner change, which ends the old owner's audio."""
+        if self.hub is not None:
+            self._owner_listeners = [listener for listener in self._owner_listeners if listener != self.hub.on_owner_change]
+        self.hub = hub
+        self.add_owner_listener(hub.on_owner_change)
+
+    async def switch_mic_source(self, source: str) -> str:
+        """Listen to `source` ("browser" or "host") and record the one in effect afterwards, which is the browser when
+        the host microphone could not be opened (the clients are told with `mic_error`). The one entry point for a
+        source change, so the WebSocket and `/api/config` behave alike. Event loop only."""
+        hub = self.hub
+        effective = await hub.set_source(source) if hub is not None else source
+        self.set_mic_source(effective)
+        return effective
+
+    def announce_vad(self, *, speech_active: bool, dbfs: float, noise_floor_dbfs: float, threshold_dbfs: float) -> None:
+        """Send every tab the detector's level, for the HUD meter. The caller limits how often."""
+        self.broadcast_json_sync(
+            VADEventMessage(
+                speech_active=speech_active,
+                dbfs=round(dbfs, 2),
+                noise_floor_dbfs=round(noise_floor_dbfs, 2),
+                threshold_dbfs=round(threshold_dbfs, 2),
+            )
+        )
+
+    def announce_mic_error(self, detail: str) -> None:
+        """Tell every tab the host microphone could not be opened."""
+        self.broadcast_json_sync(MicErrorMessage(detail=detail))
 
     @property
     def cadence(self) -> float:

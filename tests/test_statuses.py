@@ -368,7 +368,7 @@ async def test_a_rejected_turn_is_reported_and_answered_with_the_unrecognized_li
     socket = await tab(manager)
     manager.session.enter_listening("barge_in")
 
-    submit_turn(socket, manager, engine, stt, b"\x01\x00" * 1600, None)  # type: ignore[arg-type]
+    submit_turn(object(), manager, engine, stt, b"\x01\x00" * 1600, None)
     reply_started = asyncio.Event()
     manager.session.add_listener(lambda old, new, reason: reply_started.set() if new == "REPLYING" else None)
     async with asyncio.timeout(5):
@@ -388,7 +388,7 @@ async def test_a_good_transcript_clears_the_rejection() -> None:
     engine.set_stt_status("rejected")
     manager.session.enter_listening("barge_in")
 
-    submit_turn(socket, manager, engine, FakeStt("what is lucy"), b"\x01\x00" * 1600, None)  # type: ignore[arg-type]
+    submit_turn(object(), manager, engine, FakeStt("what is lucy"), b"\x01\x00" * 1600, None)
     await manager.tasks.get("stt")  # type: ignore[misc]
     await delivered()
 

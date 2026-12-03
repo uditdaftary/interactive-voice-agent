@@ -1,6 +1,10 @@
 """AudioHub: one queue and one consumer decide, from the audio alone, when you started and stopped speaking."""
 
+import asyncio
 import logging
+import threading
+import time
+from typing import Any
 
 import numpy as np
 import pytest
@@ -370,3 +374,312 @@ async def test_no_vad_events_are_built_with_nobody_connected(rig: Rig, monkeypat
     monkeypatch.setattr(rig.manager, "broadcast_json_sync", lambda message, loop=None: sent.append(message))
     await rig.send(pcm(SPEECH, 10))
     assert sent == []
+
+
+# --- the host microphone -------------------------------------------------------------------------------------------
+
+
+class FakeInputStream:
+    """A PortAudio input stream that is not one: `callback` is what the driver's thread would call with each block."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.callback = kwargs["callback"]
+        self.started = self.stopped = self.closed = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeDriver:
+    """The stream factory the hub is given instead of `sounddevice.InputStream`. `fail` is raised when opening."""
+
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.fail = fail
+        self.streams: list[FakeInputStream] = []
+
+    def __call__(self, **kwargs: Any) -> FakeInputStream:
+        if self.fail is not None:
+            raise self.fail
+        self.streams.append(FakeInputStream(**kwargs))
+        return self.streams[-1]
+
+
+def block(rms: float, index: int = 0) -> np.ndarray:
+    """One 30 ms block as the driver delivers it: int16, shape (480, 1)."""
+    return np.frombuffer(pcm(rms, 1, start_frame=index), dtype="<i2").reshape(-1, 1).copy()
+
+
+def host_rig(driver: FakeDriver, errors: list[str] | None = None) -> Rig:
+    manager = ConnectionManager(session=SessionState(listen_deadline_s=30.0, followup_window_s=30.0))
+    utterances: list[bytes] = []
+    hub = AudioHub(
+        manager,
+        settings=Settings(),
+        on_utterance=utterances.append,
+        on_mic_error=(errors if errors is not None else []).append,
+        host_stream_factory=driver,
+    )
+    manager.attach_hub(hub)
+    hub.start()
+    return Rig(hub, manager, utterances)
+
+
+async def finish(rig: Rig) -> None:
+    await rig.hub.close()
+    rig.manager.session.transition("PAUSED", "test over")
+    await rig.manager.tasks.cancel_all()
+
+
+async def deliver(rig: Rig, stream: FakeInputStream, data: np.ndarray) -> None:
+    """What the driver's thread does, from this thread, and then the loop gets to run what it was handed."""
+    stream.callback(data, len(data), None, None)
+    await asyncio.sleep(0)
+    await rig.hub.idle()
+
+
+async def test_the_host_stream_is_opened_at_16k_mono_in_30_ms_blocks() -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+
+    assert await rig.hub.set_source("host") == "host"
+
+    (stream,) = driver.streams
+    assert stream.started
+    assert (stream.kwargs["samplerate"], stream.kwargs["channels"], stream.kwargs["blocksize"]) == (16000, 1, 480)
+    assert rig.hub.source == "host"
+    await finish(rig)
+
+
+async def test_a_failed_host_open_reports_mic_error_and_stays_on_the_browser(caplog: pytest.LogCaptureFixture) -> None:
+    errors: list[str] = []
+    rig = host_rig(FakeDriver(fail=OSError("no input device")), errors)
+    rig.manager.session.transition("NARRATING", "test")
+
+    with caplog.at_level(logging.WARNING, logger="voice_agent.audio.hub"):
+        effective = await rig.hub.set_source("host")
+
+    assert effective == "browser"
+    assert rig.hub.source == "browser"
+    assert len(errors) == 1 and "no input device" in errors[0]
+    assert any(r.levelno == logging.WARNING and "host microphone" in r.getMessage() for r in caplog.records)
+    # Nothing was made up in its place: the browser microphone is still the one heard, and silence stays silence.
+    await rig.send(pcm(0.0, 20))
+    assert rig.state == "NARRATING"
+    await rig.send(pcm(SPEECH, 3))
+    assert rig.state == "LISTENING"
+    await finish(rig)
+
+
+async def test_the_manager_tells_every_tab_and_keeps_the_setting_on_browser() -> None:
+    rig = host_rig(FakeDriver(fail=OSError("no input device")))
+    tab = RecordingSocket()
+    await rig.manager.connect(tab)  # type: ignore[arg-type]
+    rig.hub._on_mic_error = rig.manager.announce_mic_error
+
+    assert await rig.manager.switch_mic_source("host") == "browser"
+    await tab.wait_until(lambda: bool(tab.messages("mic_error")))
+
+    assert rig.manager.mic_source == "browser"
+    assert "no input device" in tab.messages("mic_error")[0]["detail"]
+    await finish(rig)
+
+
+async def test_a_host_stream_that_opens_is_recorded_as_the_source() -> None:
+    rig = host_rig(FakeDriver())
+    assert await rig.manager.switch_mic_source("host") == "host"
+    assert rig.manager.mic_source == "host"
+    await finish(rig)
+
+
+async def test_host_speech_over_the_narration_barges_in_and_browser_audio_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    rig.manager.session.transition("NARRATING", "test")
+    await rig.hub.set_source("host")
+
+    await rig.send(pcm(SPEECH, 6))  # the page's microphone while the host one is the source: not heard
+    assert rig.state == "NARRATING"
+
+    await deliver(rig, driver.streams[0], block(SPEECH, 0))
+    await deliver(rig, driver.streams[0], block(SPEECH, 1))
+    assert rig.state == "LISTENING"
+    assert rig.manager.generation == 1
+    await finish(rig)
+
+
+async def test_the_callback_only_hands_the_block_to_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    await rig.hub.set_source("host")
+    loop = asyncio.get_running_loop()
+    calls: list[tuple[int, Any]] = []
+    real = loop.call_soon_threadsafe
+
+    def spy(callback: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append((threading.get_ident(), callback))
+        return real(callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_soon_threadsafe", spy)
+    data = block(SPEECH)
+    thread = threading.Thread(target=driver.streams[0].callback, args=(data, 480, None, None))
+    thread.start()
+    thread.join()
+
+    assert [ident for ident, _ in calls] == [thread.ident]  # one call, made on the driver's thread
+    assert rig.hub.pending == 0  # and nothing was queued, framed or judged on that thread
+    assert rig.hub.vad.is_speech is False
+    await asyncio.sleep(0)
+    await rig.hub.idle()
+    await finish(rig)
+
+
+async def test_a_copy_of_the_block_is_queued_not_the_drivers_buffer() -> None:
+    """The driver reuses its buffer for the next block as soon as the callback returns."""
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    await rig.hub.set_source("host")
+    data = block(SPEECH)
+    driver.streams[0].callback(data, 480, None, None)
+    data[:] = 0  # the driver's next block overwrites it
+    await asyncio.sleep(0)
+
+    queued = rig.hub._queue.get_nowait()
+    assert np.any(queued.data != 0)
+    rig.hub._queue.task_done()
+    await finish(rig)
+
+
+async def test_switching_while_the_host_feeds_takes_under_a_second_and_leaves_no_old_audio() -> None:
+    """M17: a switch finishes within 1 s, and no block of the source that was left is processed after it."""
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    loop = asyncio.get_running_loop()
+    seen: list[int] = []
+    real = rig.hub.vad.process_frame
+    enough = asyncio.Event()
+
+    def spy(frame: np.ndarray) -> bool:
+        seen.append(1)
+        if len(seen) >= 5:
+            enough.set()
+        return real(frame)
+
+    rig.hub.vad.process_frame = spy  # type: ignore[method-assign]  # counting the calls
+    await rig.hub.set_source("host")
+
+    stop = threading.Event()
+    drained = asyncio.Event()
+    delivered = [0]
+    after_switch = threading.Event()
+    target = [0]
+
+    def feeder() -> None:
+        """The driver's thread: keeps calling every stream's callback, including those already closed."""
+        data = block(SPEECH)
+        while not stop.is_set():
+            for stream in list(driver.streams):
+                stream.callback(data, 480, None, None)
+            delivered[0] += 1
+            if target[0] and delivered[0] >= target[0]:
+                after_switch.set()
+                loop.call_soon_threadsafe(drained.set)  # runs after every callback handed over before it
+                target[0] = 0
+            stop.wait(0.0005)
+
+    thread = threading.Thread(target=feeder)
+    thread.start()
+    try:
+        async with asyncio.timeout(5):
+            await enough.wait()  # the host is really feeding
+
+        started = time.perf_counter()
+        assert await rig.hub.set_source("browser") == "browser"
+        assert await rig.hub.set_source("host") == "host"
+        assert await rig.hub.set_source("browser") == "browser"
+        elapsed = time.perf_counter() - started
+        await rig.hub.idle()
+        heard_at_switch = len(seen)
+
+        target[0] = delivered[0] + 50  # let the old streams' callbacks go on for fifty more rounds
+        async with asyncio.timeout(5):
+            await drained.wait()
+        await rig.hub.idle()
+    finally:
+        stop.set()
+        thread.join()
+
+    assert elapsed < 1.0
+    assert len(seen) == heard_at_switch  # not one frame of the old source after the switch
+    assert all(stream.closed for stream in driver.streams[:-1]) and driver.streams[-1].closed
+    await finish(rig)
+
+
+async def test_switching_to_the_source_already_heard_changes_nothing_and_an_unknown_one_is_refused() -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    epoch = rig.hub.epoch
+    assert await rig.hub.set_source("browser") == "browser"
+    assert rig.hub.epoch == epoch and driver.streams == []
+
+    with pytest.raises(ValueError, match="telepathy"):
+        await rig.hub.set_source("telepathy")
+    await finish(rig)
+
+
+async def test_closing_the_hub_closes_the_host_stream_and_cancels_the_consumer() -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    await rig.hub.set_source("host")
+    task = rig.hub._task
+    assert task is not None
+
+    await rig.hub.close()
+
+    stream = driver.streams[0]
+    assert stream.stopped and stream.closed  # no PortAudio stream left open
+    assert task.cancelled()
+    rig.manager.session.transition("PAUSED", "test over")
+
+
+async def test_a_stream_that_will_not_stop_is_still_closed_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    await rig.hub.set_source("host")
+
+    def refuses() -> None:
+        raise RuntimeError("device busy")
+
+    driver.streams[0].stop = refuses  # type: ignore[method-assign]  # the failure is the test
+    with caplog.at_level(logging.WARNING, logger="voice_agent.audio.hybrid"):
+        await rig.hub.close()
+
+    assert driver.streams[0].closed
+    assert any(r.exc_info and r.exc_info[0] is RuntimeError for r in caplog.records)
+    rig.manager.session.transition("PAUSED", "test over")
+
+
+async def test_a_stream_that_fails_to_start_is_released_and_reported() -> None:
+    class Failing(FakeInputStream):
+        def start(self) -> None:
+            raise OSError("exclusive mode")
+
+    streams: list[Failing] = []
+
+    def factory(**kwargs: Any) -> Failing:
+        streams.append(Failing(**kwargs))
+        return streams[-1]
+
+    errors: list[str] = []
+    manager = ConnectionManager()
+    hub = AudioHub(manager, settings=Settings(), on_utterance=lambda _: None, on_mic_error=errors.append, host_stream_factory=factory)
+
+    assert await hub.set_source("host") == "browser"
+    assert streams[0].closed  # not left open
+    assert "exclusive mode" in errors[0]

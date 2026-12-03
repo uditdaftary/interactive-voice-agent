@@ -7,9 +7,14 @@ lives in the consumer, so no lock guards it.
 
 Browser frames are put on the queue by the WebSocket handler, on the loop. Host frames are put there from the
 PortAudio callback thread by `loop.call_soon_threadsafe`, and nothing else happens on that thread.
+
+Exactly one source is heard at a time, `browser` or `host`. A switch ends the old source's epoch first, so none of
+its audio, queued or still arriving, is processed after the switch. A host microphone that cannot be opened is
+reported with `mic_error` and the source stays `browser`.
 """
 
 import asyncio
+import functools
 import logging
 import time
 from collections.abc import Callable
@@ -18,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 import numpy as np
 
-from voice_agent.server.schemas import VADEventMessage
+from voice_agent.audio.hybrid import HybridMicrophoneBridge
 from voice_agent.vad.energy_vad import VAD_FRAME_MS, VAD_SAMPLE_RATE, VoiceActivityDetector
 
 if TYPE_CHECKING:
@@ -34,6 +39,8 @@ QUEUE_BOUND = 200
 VAD_EVENT_INTERVAL_S = 0.1
 # A problem that repeats on every chunk is logged this often, at most.
 REPEAT_LOG_INTERVAL_S = 60.0
+MIC_SOURCES = ("browser", "host")
+MAX_ERROR_DETAIL_CHARS = 200
 
 
 def normalize_audio(data: Any) -> np.ndarray:
@@ -149,12 +156,21 @@ class AudioHub:
         *,
         settings: "Settings",
         on_utterance: Callable[[bytes], None],
+        on_mic_error: Callable[[str], None] = lambda detail: None,
         vad: Optional[VoiceActivityDetector] = None,
+        host_stream_factory: Optional[Callable[..., Any]] = None,
         queue_bound: int = QUEUE_BOUND,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._manager = manager
         self._on_utterance = on_utterance
+        self._on_mic_error = on_mic_error
+        self._host = HybridMicrophoneBridge(stream_factory=host_stream_factory)
+        # The source in effect, and the one whose audio is accepted right now: None while a switch is in progress.
+        self._source = "browser"
+        self._accepting: Optional[str] = "browser"
+        self._host_serial = 0  # names each host stream, so a late block from a closed one is told apart
+        self._switch_lock = asyncio.Lock()
         self.vad = vad if vad is not None else VoiceActivityDetector.from_settings(settings)
         self._clock = clock
         self._queue: asyncio.Queue[Union[_Chunk, _Marker]] = asyncio.Queue(maxsize=queue_bound)
@@ -179,13 +195,28 @@ class AudioHub:
         return self._epoch
 
     @property
+    def source(self) -> str:
+        """The microphone being heard: `browser` or `host`."""
+        return self._source
+
+    @property
     def pending(self) -> int:
         """Chunks and markers waiting for the consumer."""
         return self._queue.qsize()
 
-    def feed_browser(self, pcm16: bytes, sample_rate: int = VAD_SAMPLE_RATE) -> None:
-        """A chunk of the owner's microphone, as the browser sent it: 16-bit little-endian PCM."""
-        self._put(_Chunk(self._epoch, pcm16, sample_rate))
+    def feed_browser(self, data: Union[bytes, np.ndarray], sample_rate: int = VAD_SAMPLE_RATE) -> None:
+        """A chunk of the owner's microphone, as the browser sent it: 16-bit little-endian PCM. Dropped unless the
+        browser is the source being heard."""
+        if self._accepting == "browser":
+            self._put(_Chunk(self._epoch, data, sample_rate))
+
+    def _put_host(self, serial: int, block: np.ndarray, status: Any) -> None:
+        """A block from the host stream numbered `serial`, arriving on the loop by `call_soon_threadsafe`."""
+        if serial != self._host_serial or self._accepting != "host":
+            return  # from a stream that has been closed, or from before the switch finished
+        if status and self._failure_log.ready(self._clock()):
+            logger.warning("The host microphone reported %s; logged once a minute.", status)
+        self._put(_Chunk(self._epoch, block, VAD_SAMPLE_RATE))
 
     def run_in_order(self, action: Callable[[], None]) -> None:
         """Run `action` on the consumer after every chunk put before this call. A turn's start and end go through
@@ -226,12 +257,46 @@ class AudioHub:
         self._task = asyncio.get_running_loop().create_task(self._consume(), name="audio-hub")
         self._task.add_done_callback(self._consumer_done)
 
+    async def set_source(self, source: str) -> str:
+        """Listen to `source` from now on, and return the source in effect afterwards.
+
+        Nothing is accepted from either source while the stream changes, and the old source's epoch ends first, so
+        no audio of the old source is processed after this returns. A host microphone that cannot be opened is
+        logged at WARNING, reported through `on_mic_error`, and leaves the browser as the source (returned as such).
+        Opening a stream blocks, so it runs in a thread.
+        """
+        if source not in MIC_SOURCES:
+            raise ValueError(f"unknown microphone source {source!r}; use one of {', '.join(MIC_SOURCES)}")
+        async with self._switch_lock:
+            if source == self._source:
+                return source
+            self._accepting = None
+            self.new_epoch()
+            try:
+                if self._source == "host":
+                    await asyncio.to_thread(self._host.close)
+                if source == "host":
+                    self._host_serial += 1
+                    deliver = functools.partial(self._put_host, self._host_serial)
+                    await asyncio.to_thread(self._host.open, asyncio.get_running_loop(), deliver)
+            except Exception as exc:  # noqa: BLE001  # PortAudio raises its own error types; logged and reported below, never faked
+                detail = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_DETAIL_CHARS]
+                logger.warning("Could not open the host microphone, staying on the browser microphone: %s", detail)
+                self._source = self._accepting = "browser"
+                self._on_mic_error(detail)
+                return "browser"
+            self._source = self._accepting = source
+            return source
+
     async def close(self) -> None:
-        """Stop the consumer. The wait is `asyncio.wait`, which a cancel of this call itself still reaches."""
+        """Stop the consumer and close the host stream. The wait is `asyncio.wait`, which a cancel of this call
+        itself still reaches."""
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
             await asyncio.wait([task])
+        self._accepting = None
+        await asyncio.to_thread(self._host.close)
 
     @staticmethod
     def _consumer_done(task: "asyncio.Task[None]") -> None:
@@ -323,11 +388,9 @@ class AudioHub:
         if now - self._last_vad_event < VAD_EVENT_INTERVAL_S or not self._manager.connection_count:
             return
         self._last_vad_event = now
-        self._manager.broadcast_json_sync(
-            VADEventMessage(
-                speech_active=is_speech,
-                dbfs=round(self.vad.frame_dbfs, 2),
-                noise_floor_dbfs=round(self.vad.noise_floor_dbfs, 2),
-                threshold_dbfs=round(self.vad.threshold_dbfs, 2),
-            )
+        self._manager.announce_vad(
+            speech_active=is_speech,
+            dbfs=self.vad.frame_dbfs,
+            noise_floor_dbfs=self.vad.noise_floor_dbfs,
+            threshold_dbfs=self.vad.threshold_dbfs,
         )

@@ -25,14 +25,12 @@ Comprehensive empirical test suite covering:
 
 import asyncio
 import contextlib
-import logging
 import threading
 import time
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from voice_agent.audio.hybrid import HybridMicrophoneBridge
 from voice_agent.audio.ring_buffer import AudioRingBuffer
 from voice_agent.server.app import create_app
 from voice_agent.server.connection_manager import ConnectionManager
@@ -290,10 +288,6 @@ def test_fuzzing_truncated_and_odd_binary_pcm_frames() -> None:
     manager = ConnectionManager()
     app = create_app(connection_manager=manager)
 
-    ring_buffer = AudioRingBuffer(capacity_samples=24000 * 5, sample_rate=24000)
-    bridge = HybridMicrophoneBridge(source="browser", ring_buffer=ring_buffer)
-    manager.register_audio_sink(bridge.feed_browser_pcm)
-
     odd_frames = [
         b"",
         b"\x00",              # 1 byte (odd)
@@ -313,8 +307,6 @@ def test_fuzzing_truncated_and_odd_binary_pcm_frames() -> None:
             ws.send_json({"type": "barge_in_trigger"})
             barge_resp = ws.receive_json()
             assert barge_resp["type"] == "barge_in"
-
-    bridge.close()
 
 
 def test_fuzzing_missing_fields_in_actions() -> None:
@@ -408,29 +400,21 @@ def test_fuzzing_unknown_voice_id_handling() -> None:
             assert resp["active_voice"] == "non-existent-cyborg-9000"
 
 
-def test_fuzzing_invalid_mic_source_desynchronization_bug() -> None:
-    """Fuzzing BUG EXPOSURE: Invalid mic source causes state desynchronization between ConnectionManager & Bridge.
+async def test_an_unknown_mic_source_is_refused_and_the_setting_is_not_touched() -> None:
+    """The manager used to record the source before asking the bridge, so a refusal left the two disagreeing. The one
+    entry point records only the source that is in effect."""
+    from voice_agent.audio.hub import AudioHub
+    from voice_agent.settings import Settings
 
-    When a client sends an invalid mic source (e.g. 'invalid_source'),
-    ConnectionManager updates self._mic_source BEFORE calling the registered callback.
-    When bridge.set_source raises ValueError, ConnectionManager catches it and logs,
-    leaving manager._mic_source set to 'invalid_source' while bridge remains on 'browser'.
-    """
     manager = ConnectionManager()
-    bridge = HybridMicrophoneBridge(source="browser")
-    manager.register_mic_source_change_callback(bridge.set_source)
+    hub = AudioHub(manager, settings=Settings(), on_utterance=lambda utterance: None)
+    manager.attach_hub(hub)
+
+    with pytest.raises(ValueError, match="quantum_sensor"):
+        await manager.switch_mic_source("quantum_sensor")
 
     assert manager.mic_source == "browser"
-    assert bridge.get_source() == "browser"
-
-    # Send invalid mic source
-    manager.set_mic_source("quantum_sensor")
-
-    # Observed defect: manager._mic_source was mutated to invalid string despite bridge rejection
-    assert manager.mic_source == "quantum_sensor"
-    assert bridge.get_source() == "browser"  # Desynchronized!
-
-    bridge.close()
+    assert hub.source == "browser"
 
 
 # ============================================================================
@@ -528,37 +512,3 @@ def test_rapid_barge_in_websocket_flooding() -> None:
 
             assert manager.generation == 100
             assert manager.state == "LISTENING"
-
-
-def test_failing_listeners_are_logged_and_the_others_still_run(caplog) -> None:
-    bridge = HybridMicrophoneBridge(source="browser")
-    frame_sizes: list[int] = []
-    barge_in_events: list[object] = []
-
-    def failing_frame_listener(frame: np.ndarray) -> None:
-        raise RuntimeError("frame listener broke")
-
-    def other_failing_frame_listener(frame: np.ndarray) -> None:
-        raise RuntimeError("second frame listener broke")
-
-    def failing_barge_in_listener(event: object) -> None:
-        raise RuntimeError("barge-in listener broke")
-
-    bridge.add_frame_callback(failing_frame_listener)
-    bridge.add_frame_callback(other_failing_frame_listener)
-    bridge.add_frame_callback(lambda frame: frame_sizes.append(frame.size))
-    bridge.add_barge_in_callback(failing_barge_in_listener)
-    bridge.add_barge_in_callback(barge_in_events.append)
-
-    with caplog.at_level(logging.ERROR, logger="voice_agent.audio.hybrid"):
-        for _ in range(3):
-            bridge._process_calibrated_frame(np.zeros(480, dtype=np.float32))
-        bridge.trigger_manual_barge_in()
-
-    assert frame_sizes == [480, 480, 480]
-    assert len(barge_in_events) == 1
-    messages = [record.getMessage() for record in caplog.records]
-    # Each frame listener runs for every 30 ms frame, so each one's failure is logged once, and a second listener is not hidden by the first.
-    assert sum("frame callback" in message for message in messages) == 2
-    assert sum("barge-in callback" in message for message in messages) == 1
-    assert all(record.exc_info for record in caplog.records)

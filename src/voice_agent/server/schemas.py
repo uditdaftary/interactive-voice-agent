@@ -459,6 +459,13 @@ class ErrorMessage(BaseProtocolMessage):
     )
 
 
+class MicErrorMessage(BaseProtocolMessage):
+    """The host microphone could not be opened. The session stays on the browser microphone."""
+
+    type: Literal["mic_error"] = "mic_error"
+    detail: str = Field(..., description="What the audio driver said, cut to a short line")
+
+
 class ReplyErrorMessage(BaseProtocolMessage):
     """A reply could not be produced or spoken. The session carries on; nothing else about the failure is exposed."""
 
@@ -478,6 +485,7 @@ ServerMessage = Union[
     TelemetryMessage,
     UserSpeechTranscriptMessage,
     ReplyErrorMessage,
+    MicErrorMessage,
     AudioSegmentMessage,
     AudioStopMessage,
     ErrorMessage,

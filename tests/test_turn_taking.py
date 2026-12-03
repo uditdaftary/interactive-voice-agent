@@ -80,7 +80,7 @@ def submit(
     utterance: bytes | None = PCM,
     fallback: str | None = None,
 ) -> None:
-    submit_turn(StubSocket(), manager, engine, stt, utterance, fallback)  # type: ignore[arg-type]
+    submit_turn(StubSocket.app, manager, engine, stt, utterance, fallback)
 
 
 async def stt_finished(task: asyncio.Task[Any] | None) -> None:

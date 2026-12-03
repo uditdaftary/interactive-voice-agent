@@ -6,7 +6,7 @@ and raw binary audio frames.
 
 import asyncio
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -62,7 +62,7 @@ def _preview_text(engine: Optional[Any], raw: Optional[str]) -> str:
 
 
 def submit_turn(
-    websocket: WebSocket,
+    app: Any,
     manager: ConnectionManager,
     engine: Optional[Any],
     stt_engine: Optional[Any],
@@ -93,12 +93,12 @@ def submit_turn(
     # Suspended here, in the same step as the claim, so the clock cannot run out before the task starts.
     session.suspend_deadline(turn)
     manager.tasks.spawn(
-        _transcribe(websocket, manager, engine, stt_engine, turn, utterance, fallback), "stt", replace=True
+        _transcribe(app, manager, engine, stt_engine, turn, utterance, fallback), "stt", replace=True
     )
 
 
 async def _transcribe(
-    websocket: WebSocket,
+    app: Any,
     manager: ConnectionManager,
     engine: Optional[Any],
     stt_engine: Optional[Any],
@@ -111,7 +111,7 @@ async def _transcribe(
     started = time.perf_counter()
     try:
         try:
-            active = stt_engine if stt_engine else await _ensure_stt_engine(websocket.app)
+            active = stt_engine if stt_engine else await _ensure_stt_engine(app)
             transcript = await asyncio.to_thread(active.transcribe, utterance, SAMPLE_RATE)
         except Exception:  # noqa: BLE001  # logged with its traceback; the user hears "I didn't catch that"
             logger.exception("STT transcription failed; treating the utterance as unrecognized")
@@ -127,6 +127,23 @@ async def _transcribe(
     finally:
         # Scoped to this turn: if the task was cancelled because a newer turn began, that turn's own clock stays as it is.
         manager.session.resume_deadline(turn)
+
+
+def utterance_sink(app: Any) -> Callable[[bytes], None]:
+    """What the audio hub calls when the server's own detector ends a turn: the same path as a turn that ends on
+    the client's `voice_end`. The engine and the recognizer are read when the turn ends, not when this is built."""
+
+    def end_of_turn(utterance: bytes) -> None:
+        submit_turn(
+            app,
+            app.state.connection_manager,
+            getattr(app.state, "narration_engine", None),
+            getattr(app.state, "stt_engine", None),
+            utterance,
+            None,
+        )
+
+    return end_of_turn
 
 
 def _deliver(manager: ConnectionManager, engine: Optional[Any], turn: int, text: str, latency_ms: float) -> None:
@@ -187,7 +204,7 @@ async def handle_client_text_message(
     elif isinstance(msg, SetMicSourceMessage):
         # The tab the user points at the microphone takes the audio with it, from whichever tab had it.
         manager.claim_ownership(websocket, explicit=True)
-        manager.set_mic_source(msg.source)
+        await manager.switch_mic_source(msg.source)
         await manager.broadcast_state()
 
     elif isinstance(msg, BargeInTriggerMessage):
@@ -262,7 +279,7 @@ async def handle_client_text_message(
         elif not manager.session.turn_claimed:
             acc = getattr(manager, "accumulator", None)
             utterance = acc.flush() if acc is not None else None
-            submit_turn(websocket, manager, engine, stt_engine, utterance, _preview_text(engine, msg.fallback_query))
+            submit_turn(websocket.app, manager, engine, stt_engine, utterance, _preview_text(engine, msg.fallback_query))
 
 
 async def _handle_frame(
@@ -295,7 +312,7 @@ async def _handle_frame(
                 if acc.is_speaking:
                     session.extend_deadline()  # the user is talking: the wait must not end on them
                 if utterance:
-                    submit_turn(websocket, manager, engine, stt_engine, utterance, None)
+                    submit_turn(websocket.app, manager, engine, stt_engine, utterance, None)
             else:
                 # Disarmed, the accumulator only refreshes its pre-roll (so initial consonants are never lost):
                 # an hour of narration must not buffer an hour of microphone. The session's state listener already
