@@ -283,16 +283,23 @@ class BuiltinServer:
     # ------------------------------------------------------------------- watch
 
     async def _supervise(self, process: subprocess.Popen[bytes]) -> None:
-        """Report a crash while `ok` and restart: after 1, 2 and 4 s, and no more than three times per window."""
+        """Report a crash while `ok` and restart: after 1, 2 and 4 s, and no more than three restarts per window.
+
+        A restart that fails (the new child exits before it answers, or does not answer in time) is an attempt like
+        any other: it takes the next backoff, and the status stays `error` only once the attempts are used up.
+        """
         restarts: list[float] = []
+        crashed: subprocess.Popen[bytes] | None = process
         try:
             while True:
-                while process.poll() is None:  # noqa: ASYNC110  # a Popen has no awaitable exit, so it is polled
-                    await asyncio.sleep(WATCH_POLL_S)
-                detail = self._exit_detail(process.returncode)
-                self._release(process)
-                logger.warning("built-in server stopped by itself: %s", detail)
-                self._set("error", detail)
+                if crashed is not None:
+                    while crashed.poll() is None:  # noqa: ASYNC110  # a Popen has no awaitable exit, so it is polled
+                        await asyncio.sleep(WATCH_POLL_S)
+                    detail = self._exit_detail(crashed.returncode)
+                    self._release(crashed)
+                    logger.warning("built-in server stopped by itself: %s", detail)
+                    self._set("error", detail)
+                # else: the last restart failed, and `_launch` has already set the status `error` with its reason
                 now = self._clock()
                 restarts = [started for started in restarts if now - started < self._restart_window_s]
                 if len(restarts) >= len(self._backoff_s):
@@ -305,9 +312,12 @@ class BuiltinServer:
                 delay = self._backoff_s[len(restarts)]
                 restarts.append(now)
                 await asyncio.sleep(delay)
-                if not await self._launch() or self._process is None:
+                if self._stopped:
                     return
-                process = self._process
+                await self._launch()
+                if self._stopped or self.status == "missing":  # the files are gone: only a new choice can help
+                    return
+                crashed = self._process  # None when the restart failed
         except Exception:  # noqa: BLE001  # the watcher is a bare task; log its failure and say so in the status
             logger.exception("built-in server: the watcher failed")
             self._set("error", "The built-in server watcher failed")

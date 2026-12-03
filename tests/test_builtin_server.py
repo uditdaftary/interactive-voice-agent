@@ -405,7 +405,8 @@ def policy_server(clock: Callable[[], float], launches: list[str], *, window_s: 
         launches.append("launch")
         server._process = CrashingProcess()  # type: ignore[assignment]
         server._set("ok")
-        return len(launches) < 50
+        server._stopped = len(launches) >= 50  # the test's own limit, for a policy that would go on for ever
+        return True
 
     server._launch = launch  # type: ignore[method-assign]
     return server
@@ -440,6 +441,79 @@ async def test_crashes_spread_beyond_the_window_are_not_counted_together() -> No
     server = policy_server(clock, launches)
     await server._supervise(CrashingProcess())  # type: ignore[arg-type]
     assert len(launches) == 50  # it keeps restarting until the test's own limit stops it
+
+
+class LiveProcess(ExitedProcess):
+    """A child that is running and stays so."""
+
+    def __init__(self) -> None:
+        super().__init__(returncode=0)
+        self.pid = 4343
+
+    def poll(self) -> int | None:
+        return None
+
+
+BACKOFF = (0.011, 0.012, 0.013)  # distinct values, so the sleeps of the policy can be told from the polling
+
+
+def restart_server(results: list[str], delays: list[float], monkeypatch: pytest.MonkeyPatch) -> BuiltinServer:
+    """A server whose restarts end as `results` say (`ok`, `error` or `missing`), and which records the backoff it sleeps."""
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(seconds: float, *rest: Any) -> None:
+        if seconds in BACKOFF:
+            delays.append(seconds)
+        await real_sleep(seconds, *rest)
+
+    monkeypatch.setattr(server_module.asyncio, "sleep", recording_sleep)
+    server = BuiltinServer("tiny", backoff_s=BACKOFF, manifest=make_manifest())
+    outcomes = iter(results)
+
+    async def launch() -> bool:
+        outcome = next(outcomes)
+        if outcome == "ok":
+            server._process = LiveProcess()  # type: ignore[assignment]
+            server._set("ok")
+        else:
+            server._set(outcome, f"restart ended {outcome}")
+        return outcome == "ok"
+
+    server._launch = launch  # type: ignore[method-assign]
+    return server
+
+
+async def test_a_restart_that_fails_is_an_attempt_and_the_next_one_can_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    server = restart_server(["error", "ok"], delays, monkeypatch)
+    watcher = asyncio.create_task(server._supervise(CrashingProcess()))  # type: ignore[arg-type]
+    try:
+        await until(lambda: server.status == "ok")
+    finally:
+        watcher.cancel()
+        await asyncio.wait({watcher})
+
+    assert delays == [0.011, 0.012]  # the failed restart took the first backoff, and the next attempt the second
+
+
+async def test_restarts_that_all_fail_use_the_attempts_up_and_leave_the_last_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    server = restart_server(["error", "error", "error", "ok"], delays, monkeypatch)
+
+    await server._supervise(CrashingProcess())  # type: ignore[arg-type]
+
+    assert delays == [0.011, 0.012, 0.013]
+    assert (server.status, server.detail) == ("error", "restart ended error")  # the fourth result was never asked for
+
+
+async def test_a_restart_that_finds_the_files_gone_stops_trying(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    server = restart_server(["missing", "ok"], delays, monkeypatch)
+
+    await server._supervise(CrashingProcess())  # type: ignore[arg-type]
+
+    assert delays == [0.011]
+    assert server.status == "missing"
 
 
 # ------------------------------------------------------------- restart, real fake processes
