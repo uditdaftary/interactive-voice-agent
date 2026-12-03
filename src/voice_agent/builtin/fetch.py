@@ -19,7 +19,6 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-import zlib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import IO, Literal
 from urllib.parse import urlsplit
@@ -241,27 +240,26 @@ def _reject_unsafe(archive: zipfile.ZipFile, dest: Path) -> None:
             raise FetchError(f"unsafe path in {Path(str(archive.filename)).name}: {info.filename!r}")
 
 
-def _crc32(path: Path) -> int:
-    crc = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(CHUNK_BYTES):
-            crc = zlib.crc32(chunk, crc)
-    return crc
-
-
 def _members(archive: zipfile.ZipFile) -> list[str]:
     return [info.filename for info in archive.infolist() if not info.is_dir()]
 
 
 def _already_unpacked(archive: zipfile.ZipFile, dest: Path) -> bool:
-    """True when every file of the zip is on disk with the zip's own size and CRC-32."""
+    """True when every file of the zip is on disk with exactly the zip's bytes.
+
+    A compare, not a checksum: a CRC-32 can be matched by editing four bytes, so a modified file could pass it.
+    """
     for info in archive.infolist():
         if info.is_dir():
             continue
         target = dest / info.filename
         try:
-            if target.stat().st_size != info.file_size or _crc32(target) != info.CRC:
+            if target.stat().st_size != info.file_size:
                 return False
+            with archive.open(info) as member, target.open("rb") as on_disk:
+                while chunk := member.read(CHUNK_BYTES):
+                    if on_disk.read(len(chunk)) != chunk:
+                        return False
         except OSError as exc:
             log.debug("%s is not in place yet: %s", info.filename, exc)
             return False

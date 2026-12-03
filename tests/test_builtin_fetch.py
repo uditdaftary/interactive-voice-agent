@@ -4,15 +4,18 @@ Everything runs offline. Download tests talk to a stdlib HTTP server on 127.0.0.
 """
 
 import dataclasses
+import functools
 import hashlib
 import http.client
 import io
 import os
+import random
 import re
 import threading
 import types
 import urllib.request
 import zipfile
+import zlib
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -403,6 +406,32 @@ def test_a_folder_unpacked_by_hand_is_adopted_without_rewriting_it(
     monkeypatch.setattr(fetch_module, "_extract", boom)
     unpack((archive,), tmp_path, dest)
     assert unpacked_marker(dest, archive).exists()
+    assert unpacked_complete(dest, (archive,))
+
+
+@functools.cache
+def _crc32_collision() -> tuple[bytes, bytes]:
+    """Two different 8-byte strings with the same CRC-32, found by a seeded birthday search (about 80 000 tries)."""
+    rng = random.Random(1234)
+    seen: dict[int, bytes] = {}
+    while True:
+        data = rng.randbytes(8)
+        crc = zlib.crc32(data)
+        if crc in seen and seen[crc] != data:
+            return seen[crc], data
+        seen[crc] = data
+
+
+def test_a_file_with_the_zip_size_and_crc_but_other_bytes_is_not_adopted(tmp_path: Path) -> None:
+    genuine, forged = _crc32_collision()
+    assert genuine != forged
+    assert zlib.crc32(genuine) == zlib.crc32(forged)
+    archive = _zip_entry(tmp_path, {EXE_NAME: genuine})
+    dest = tmp_path / "server"
+    dest.mkdir()
+    (dest / EXE_NAME).write_bytes(forged)  # a size and CRC-32 check would accept this
+    unpack((archive,), tmp_path, dest)
+    assert (dest / EXE_NAME).read_bytes() == genuine
     assert unpacked_complete(dest, (archive,))
 
 
