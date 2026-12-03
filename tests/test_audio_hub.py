@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from fakes import FakeDriver, FakeInputStream, RecordingSocket
+from voice_agent.audio import hybrid
 from voice_agent.audio.hub import FRAME_SAMPLES, QUEUE_BOUND, AudioHub, normalize_audio, to_pcm16
 from voice_agent.orchestrator.state_machine import SessionState
 from voice_agent.server.connection_manager import ConnectionManager
@@ -782,3 +783,16 @@ async def test_a_host_status_warning_does_not_hide_a_processing_failure_that_fol
     assert any("input overflow" in record.getMessage() for record in caplog.records)
     assert any(record.exc_info and record.exc_info[0] is RuntimeError for record in caplog.records)
     await finish(rig)
+
+
+def test_the_default_stream_is_looked_up_when_the_stream_is_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bridge built before a test patched `sounddevice` (the module-level app is one) still opens what is patched."""
+    bridge = hybrid.HybridMicrophoneBridge()  # no factory given: the default
+    driver = FakeDriver()
+    monkeypatch.setattr(hybrid, "_sounddevice_input_stream", driver)
+
+    bridge.open(object(), lambda block, status: None)  # type: ignore[arg-type]
+
+    assert len(driver.streams) == 1 and driver.streams[0].started
+    bridge.close()
+    assert driver.streams[0].closed

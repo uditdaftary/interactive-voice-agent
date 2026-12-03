@@ -32,7 +32,9 @@ class HybridMicrophoneBridge:
     """
 
     def __init__(self, *, stream_factory: Optional[Callable[..., Any]] = None) -> None:
-        self._stream_factory = stream_factory or _sounddevice_input_stream
+        # Not resolved here: the default is looked up when the stream is opened, so a bridge built long before (the
+        # module-level app) still goes through whatever `_sounddevice_input_stream` is then, which the tests rely on.
+        self._stream_factory = stream_factory
         self._stream: Any = None
 
     @property
@@ -48,7 +50,8 @@ class HybridMicrophoneBridge:
         def callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
             loop.call_soon_threadsafe(deliver, indata.copy(), status)
 
-        stream = self._stream_factory(
+        factory = self._stream_factory or _sounddevice_input_stream
+        stream = factory(
             samplerate=VAD_SAMPLE_RATE, channels=1, dtype="int16", blocksize=BLOCK_SAMPLES, callback=callback
         )
         try:
