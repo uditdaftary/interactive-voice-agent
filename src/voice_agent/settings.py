@@ -86,6 +86,14 @@ class Settings:
     builtin_backend: BuiltinBackend = "auto"
     builtin_start_timeout_s: float = 180.0
 
+    # Server-side speech detection (the one place that decides when you started and stopped speaking). The silence that
+    # ends a turn; how many consecutive loud 30 ms frames count as the start of speech; and the RMS (0 to 1 of full
+    # scale) of the quietest frame that counts as loud. 0.008 sits under the 0.010 a quiet voice measures, so the
+    # high-pass filter's loss on a low voice cannot push such a frame under it.
+    vad_turn_end_ms: int = 1400
+    vad_onset_frames: int = 2
+    vad_speech_rms: float = 0.008
+
 
 def _provider_name(raw: str | None, default: str) -> str:
     """Lower case and stripped. A name `/api/config` would reject fails here, at load, not at the first request."""
@@ -117,6 +125,30 @@ def _positive_seconds(raw: str | None, default: float, variable: str) -> float:
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"{variable} must be greater than zero; got {raw!r}")
     return seconds
+
+
+def _positive_int(raw: str | None, default: int, variable: str) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{variable} must be a whole number; got {raw!r}") from None
+    if value <= 0:
+        raise ValueError(f"{variable} must be greater than zero; got {raw!r}")
+    return value
+
+
+def _rms_level(raw: str | None, default: float, variable: str) -> float:
+    if raw is None:
+        return default
+    try:
+        level = float(raw)
+    except ValueError:
+        raise ValueError(f"{variable} must be a number between 0 and 1; got {raw!r}") from None
+    if not math.isfinite(level) or not 0.0 < level < 1.0:
+        raise ValueError(f"{variable} must be greater than 0 and less than 1; got {raw!r}")
+    return level
 
 
 def _env_bool(raw: str | None, default: bool) -> bool:
@@ -166,4 +198,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             defaults.builtin_start_timeout_s,
             "VOICE_AGENT_BUILTIN_START_TIMEOUT_S",
         ),
+        vad_turn_end_ms=_positive_int(source.get("VOICE_AGENT_VAD_TURN_END_MS"), defaults.vad_turn_end_ms, "VOICE_AGENT_VAD_TURN_END_MS"),
+        vad_onset_frames=_positive_int(
+            source.get("VOICE_AGENT_VAD_ONSET_FRAMES"), defaults.vad_onset_frames, "VOICE_AGENT_VAD_ONSET_FRAMES"
+        ),
+        vad_speech_rms=_rms_level(source.get("VOICE_AGENT_VAD_SPEECH_RMS"), defaults.vad_speech_rms, "VOICE_AGENT_VAD_SPEECH_RMS"),
     )

@@ -139,7 +139,9 @@ def test_builtin_settings_reject_nonsense_at_load(name: str, raw: str) -> None:
 
 def test_the_new_settings_come_last_and_fast_leaves_them_alone() -> None:
     names = [field.name for field in dataclasses.fields(Settings)]
-    assert names[-4:] == ["llm_provider", "builtin_model", "builtin_backend", "builtin_start_timeout_s"]
+    first = names.index("llm_provider")
+    assert names[first : first + 4] == ["llm_provider", "builtin_model", "builtin_backend", "builtin_start_timeout_s"]
+    assert names.index("vad_turn_end_ms") > names.index("builtin_start_timeout_s")  # appended after them, at the end
     assert Settings.fast().builtin_start_timeout_s == 180.0  # waiting for a model to load is not pacing
 
 
@@ -153,3 +155,32 @@ def test_the_engine_builds_its_client_with_the_configured_provider() -> None:
     )
     assert engine.llm.provider == "none"
     assert engine.statuses().llm_status == "none"
+
+
+def test_vad_defaults_and_env_overrides() -> None:
+    s = Settings()
+    assert (s.vad_turn_end_ms, s.vad_onset_frames, s.vad_speech_rms) == (1400, 2, 0.008)
+
+    loaded = load_settings(
+        {"VOICE_AGENT_VAD_TURN_END_MS": "900", "VOICE_AGENT_VAD_ONSET_FRAMES": "3", "VOICE_AGENT_VAD_SPEECH_RMS": "0.02"}
+    )
+    assert (loaded.vad_turn_end_ms, loaded.vad_onset_frames, loaded.vad_speech_rms) == (900, 3, 0.02)
+
+
+@pytest.mark.parametrize(
+    "variable, raw",
+    [
+        ("VOICE_AGENT_VAD_TURN_END_MS", "0"),
+        ("VOICE_AGENT_VAD_TURN_END_MS", "-5"),
+        ("VOICE_AGENT_VAD_TURN_END_MS", "slow"),
+        ("VOICE_AGENT_VAD_ONSET_FRAMES", "0"),
+        ("VOICE_AGENT_VAD_ONSET_FRAMES", "1.5"),
+        ("VOICE_AGENT_VAD_SPEECH_RMS", "0"),
+        ("VOICE_AGENT_VAD_SPEECH_RMS", "1"),
+        ("VOICE_AGENT_VAD_SPEECH_RMS", "nan"),
+        ("VOICE_AGENT_VAD_SPEECH_RMS", "loud"),
+    ],
+)
+def test_a_bad_vad_setting_fails_at_load_and_names_the_variable(variable: str, raw: str) -> None:
+    with pytest.raises(ValueError, match=variable):
+        load_settings({variable: raw})

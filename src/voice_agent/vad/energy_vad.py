@@ -3,9 +3,12 @@
 and onset persistence for conversational voice agents.
 """
 
-from typing import Any, Generator, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Generator, List, Optional, Union
 import logging
 import numpy as np
+
+if TYPE_CHECKING:
+    from voice_agent.settings import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +16,10 @@ try:
     from scipy.signal import lfilter
 except ImportError:
     lfilter = None
+
+# The detector judges 16 kHz audio in frames of this length: the settings count turn-end silence and onset in them.
+VAD_SAMPLE_RATE = 16000
+VAD_FRAME_MS = 30
 
 
 class VoiceActivityDetector:
@@ -64,12 +71,12 @@ class VoiceActivityDetector:
             else:
                 self._fixed_threshold_dbfs = float(20.0 * np.log10(eth))
 
-        # Filter state for stateful 1st-order IIR high-pass filter: y[n] = x[n] - x[n-1] + R * y[n-1]
+        # Stateful 1st-order IIR high-pass filter: y[n] = x[n] - x[n-1] + R * y[n-1]. The one state, `_filter_zi`, is the
+        # transposed direct-form II delay that scipy's lfilter carries; the numpy path advances the very same state, so a
+        # switch between the two paths in mid-stream cannot desynchronise the filter.
         self._b = np.array([1.0, -1.0], dtype=np.float32)
         self._a = np.array([1.0, -self.high_pass_r], dtype=np.float32)
         self._filter_zi = np.zeros(1, dtype=np.float32)
-        self._prev_x = 0.0
-        self._prev_y = 0.0
 
         # Sample accumulator FIFO
         self._fifo = np.empty(0, dtype=np.float32)
@@ -83,6 +90,8 @@ class VoiceActivityDetector:
         self._consecutive_speech_frames = 0
         self._silence_frames = 0
         self._has_speech_occurred = False
+        # The level of the frame `_step_frame` last judged, so a caller reads it instead of running the filter again.
+        self.frame_dbfs = -120.0
 
         # Acoustic Echo Suppression (AES) / Ducking state
         self._is_playback_active = False
@@ -91,6 +100,17 @@ class VoiceActivityDetector:
         # Per-frame fallbacks: each is logged once per instance.
         self._unconvertible_input_logged = False
         self._lfilter_fallback_logged = False
+
+    @classmethod
+    def from_settings(cls, settings: "Settings") -> "VoiceActivityDetector":
+        """The detector the server runs: 16 kHz, 30 ms frames, and the turn-end silence, onset and loudness from `settings`."""
+        return cls(
+            sample_rate=VAD_SAMPLE_RATE,
+            frame_duration_ms=VAD_FRAME_MS,
+            energy_threshold=settings.vad_speech_rms,
+            onset_frames=settings.vad_onset_frames,
+            turn_completion_frames=max(1, round(settings.vad_turn_end_ms / VAD_FRAME_MS)),
+        )
 
     @property
     def is_playback_active(self) -> bool:
@@ -126,8 +146,6 @@ class VoiceActivityDetector:
         """
         self._fifo = np.empty(0, dtype=np.float32)
         self._filter_zi = np.zeros(1, dtype=np.float32)
-        self._prev_x = 0.0
-        self._prev_y = 0.0
         if not preserve_noise_floor:
             self.noise_floor_dbfs = float(self.initial_noise_floor_dbfs)
             self.threshold_dbfs = self.noise_floor_dbfs + self.snr_margin_db
@@ -137,6 +155,7 @@ class VoiceActivityDetector:
         self._consecutive_speech_frames = 0
         self._silence_frames = 0
         self._has_speech_occurred = False
+        self.frame_dbfs = -120.0
         self._is_playback_active = False
         self._reference_ducking_threshold = None
 
@@ -183,8 +202,8 @@ class VoiceActivityDetector:
 
         return chunk
 
-    def _apply_filter(self, frame: np.ndarray) -> np.ndarray:  # type: ignore[return]  # matrix L8, fixed in S4.1
-        """Apply zero-mean centering and stateful 1st-order IIR high-pass filter (80 Hz, R=0.968)."""
+    def _apply_filter(self, frame: np.ndarray) -> np.ndarray:
+        """Apply zero-mean centering and the stateful 1st-order IIR high-pass filter (80 Hz, R=0.968)."""
         if len(frame) == 0:
             return frame
 
@@ -196,23 +215,26 @@ class VoiceActivityDetector:
                 y, self._filter_zi = lfilter(self._b, self._a, centered, zi=self._filter_zi)
                 return y.astype(np.float32)
             except (TypeError, ValueError):
-                # lfilter raises ValueError on a shape or state mismatch and TypeError on non-numeric input. Runs per frame: log once.
-                if not self._lfilter_fallback_logged:
-                    self._lfilter_fallback_logged = True
-                    logger.debug("scipy lfilter rejected a frame; using the pure-Python high-pass loop")
-            # Fallback pure-numpy/python loop
-            y = np.empty_like(centered)
-            px, py = self._prev_x, self._prev_y
-            r = self.high_pass_r
-            for i in range(len(centered)):
-                cx = centered[i]
-                cy = cx - px + r * py
-                y[i] = cy
-                px = cx
-                py = cy
-            self._prev_x = float(px)
-            self._prev_y = float(py)
-            return y
+                # lfilter raises ValueError on a shape or state mismatch and TypeError on non-numeric input.
+                self._note_numpy_filter("scipy lfilter rejected a frame")
+        else:
+            self._note_numpy_filter("scipy is not installed")
+
+        # The same recurrence in numpy, on the same state. Runs per frame: the reason is logged once, above.
+        y = np.empty_like(centered)
+        delay = float(self._filter_zi[0])
+        r = self.high_pass_r
+        for i in range(len(centered)):
+            out = float(centered[i]) + delay
+            y[i] = out
+            delay = r * out - float(centered[i])
+        self._filter_zi = np.array([delay], dtype=np.float32)
+        return y
+
+    def _note_numpy_filter(self, reason: str) -> None:
+        if not self._lfilter_fallback_logged:
+            self._lfilter_fallback_logged = True
+            logger.warning("%s; the high-pass filter runs in numpy, which is slower", reason)
 
     def compute_energy(self, frame: np.ndarray) -> float:
         """Computes scale-invariant RMS energy normalized in [0.0, 1.0]."""
@@ -249,10 +271,9 @@ class VoiceActivityDetector:
         rms = min(rms_filt, rms_centered)
         if rms_centered == 0.0:
             self._filter_zi = np.zeros(1, dtype=np.float32)
-            self._prev_x = 0.0
-            self._prev_y = 0.0
 
         frame_dbfs = float(20.0 * np.log10(rms + 1e-12))
+        self.frame_dbfs = frame_dbfs
 
         # Asymmetric dual-rate EMA noise floor tracking
         if frame_dbfs < self.noise_floor_dbfs:
