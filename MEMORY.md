@@ -2,7 +2,7 @@
 
 *Persistent Knowledge Store, Hardware Constraints, Mathematical Models, and Invariant Rules*
 
-This file records decisions as they were made. Where the code on main has since changed, a **Superseded** note says what the code does now; the README and the code are the current reference. Timings in this file were not measured unless a test is named beside them.
+This file records decisions as they were made. Where a section has a **Superseded** note, the note says what the code does now. Sections without one may be out of date, so the README and the code are the current reference. Timings in this file are not measured unless a test is named beside them.
 
 ---
 
