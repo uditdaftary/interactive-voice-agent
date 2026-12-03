@@ -220,6 +220,39 @@ async def test_choosing_another_builtin_model_restarts_the_server() -> None:
     await engine.stop_builtin()
 
 
+@pytest.mark.parametrize("outcome", ["missing", "error"])
+async def test_choosing_the_builtin_model_again_restarts_a_server_that_is_missing_or_failed(outcome: str) -> None:
+    tally = StubTally(outcome=outcome)
+    _, engine = make_engine(tally, provider="ollama")
+    engine.configure_llm(provider="builtin", builtin_model="tiny")
+    await until(lambda: engine.statuses().llm_status == outcome)
+
+    tally.options["outcome"] = "ok"  # the files are there now: `fetch` has run
+    engine.configure_llm(provider="builtin", builtin_model="tiny")
+    engine.configure_llm(provider="builtin", builtin_model="tiny")  # the same save again, over the WebSocket
+    await until(lambda: engine.statuses().llm_status == "ok")
+    await asyncio.sleep(0.05)
+
+    assert [server.model_id for server in tally.servers] == ["tiny", "tiny"]  # restarted once, not twice
+    assert tally.servers[0].stops == 1
+    assert tally.running == [tally.servers[1]]
+    await engine.stop_builtin()
+
+
+async def test_a_save_that_does_not_name_the_builtin_model_leaves_a_failed_server_alone() -> None:
+    """A change to web search sends neither the provider nor the model."""
+    tally = StubTally(outcome="error")
+    _, engine = make_engine(tally)
+    engine.start_builtin_if_selected()
+    await until(lambda: engine.statuses().llm_status == "error")
+
+    engine.configure_llm(web_search_enabled=False)
+    await asyncio.sleep(0.05)
+
+    assert len(tally.servers) == 1
+    await engine.stop_builtin()
+
+
 async def test_changing_the_model_while_another_provider_is_chosen_starts_nothing() -> None:
     tally = StubTally()
     _, engine = make_engine(tally, provider="ollama")

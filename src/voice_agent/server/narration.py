@@ -250,7 +250,17 @@ class NarrationEngine:
         self.llm.update_config(**fields)
 
         chosen = builtin_model if builtin_model else self._builtin_model
-        if is_builtin and (not was_builtin or chosen != self._builtin_model):
+        # Choosing the built-in model again also restarts a server that is missing its files or has failed: the message
+        # says to fetch the files and choose again. One that is loading or ok is left alone, which is what makes a save
+        # sent twice (REST, then WebSocket) a no-op: the first copy's new server is already `loading`.
+        retry = (
+            is_builtin
+            and was_builtin
+            and (provider is not None or bool(builtin_model))
+            and self._builtin is not None
+            and self._builtin.status in ("missing", "error")
+        )
+        if is_builtin and (not was_builtin or chosen != self._builtin_model or retry):
             self._builtin_model = chosen
             self._schedule_builtin(chosen)
         elif was_builtin and not is_builtin:
