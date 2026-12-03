@@ -16,6 +16,7 @@ Validates:
 """
 
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
@@ -316,3 +317,40 @@ def test_malformed_client_payload_resilience(isolated_app) -> None:
             resp = ws.receive_json()
             assert resp["type"] == "state_sync"
             assert resp["cadence"] == 1.1
+
+
+def test_push_to_talk_and_audio_say_so_when_the_audio_pipeline_is_not_running(isolated_app, caplog) -> None:
+    """A client used without the app's lifespan never starts the hub: a press must not wait in its queue for ever."""
+    app, manager = isolated_app
+    client = TestClient(app)  # no `with`: the lifespan, which starts the hub, does not run
+
+    with caplog.at_level(logging.WARNING, logger="voice_agent.server.connection_manager"):
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "voice_start"})
+            error = ws.receive_json()
+            assert error["type"] == "error" and "audio pipeline" in error["detail"]
+            for _ in range(3):
+                ws.send_bytes(bytes([1, 0]) * 480)
+            ws.send_json({"type": "voice_end"})
+            assert ws.receive_json()["type"] == "error"
+
+    assert manager.state == "PAUSED"
+    warnings = [r for r in caplog.records if "audio pipeline" in r.getMessage()]
+    assert len(warnings) == 1  # three frames and two presses, one line
+
+
+def test_audio_without_an_audio_pipeline_is_logged_once(isolated_app, caplog) -> None:
+    app, manager = isolated_app
+
+    with TestClient(app) as client, caplog.at_level(logging.WARNING, logger="voice_agent.server.connection_manager"):
+        manager.hub = None  # a bare router: nothing is attached
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            for _ in range(3):
+                ws.send_bytes(bytes([1, 0]) * 480)
+            ws.send_json({"type": "set_cadence", "cadence": 1.4})
+            assert ws.receive_json()["cadence"] == 1.4  # the frames before it were handled
+
+    warnings = [r for r in caplog.records if "audio pipeline" in r.getMessage()]
+    assert len(warnings) == 1 and "not attached" in warnings[0].getMessage()

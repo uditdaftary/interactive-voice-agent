@@ -207,6 +207,11 @@ class AudioHub:
         return self._source
 
     @property
+    def is_running(self) -> bool:
+        """Whether the consumer is running: audio and markers put on the queue are handled only while it is."""
+        return self._task is not None and not self._task.done()
+
+    @property
     def pending(self) -> int:
         """Chunks and markers waiting for the consumer."""
         return self._queue.qsize()

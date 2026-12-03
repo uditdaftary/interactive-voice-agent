@@ -109,6 +109,7 @@ class ConnectionManager:
         self._stt_engine: Optional[Any] = stt_engine
         self._accumulator: Optional[Any] = accumulator
         self._stt_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._audio_pipeline_warned = False
 
         # Optional callbacks for DSP / Orchestrator integration
         self._audio_sink: Optional[Callable[[bytes], Any]] = None
@@ -330,6 +331,13 @@ class ConnectionManager:
                 threshold_dbfs=round(threshold_dbfs, 2),
             )
         )
+
+    def warn_audio_pipeline_down(self, why: str) -> None:
+        """Say once, at WARNING, that microphone audio and push-to-talk have nowhere to go. The app starts its audio hub
+        with its lifespan, so this is a router used without one (a bare manager, or a client that skipped the lifespan)."""
+        if not self._audio_pipeline_warned:
+            self._audio_pipeline_warned = True
+            logger.warning("Microphone audio and push-to-talk are dropped: the audio pipeline %s.", why)
 
     def announce_mic_error(self, detail: str) -> None:
         """Tell every tab the host microphone could not be opened."""

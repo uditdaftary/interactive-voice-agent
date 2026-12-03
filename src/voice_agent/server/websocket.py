@@ -225,7 +225,7 @@ async def handle_client_text_message(
         if not _owns_microphone(manager, websocket, "voice_start"):
             return
         # In order with the audio sent before it, so the recording starts at the press and not before.
-        _in_audio_order(manager, lambda: _start_held_turn(websocket, manager))
+        await _in_audio_order(websocket, manager, lambda: _start_held_turn(websocket, manager))
 
     elif isinstance(msg, SetCadenceMessage):
         manager.set_cadence(msg.cadence)
@@ -283,16 +283,21 @@ async def handle_client_text_message(
             return
         preview = _preview_text(engine, msg.fallback_query)
         # In order with the audio sent before it: the tail of the last word is still on its way through the hub's queue.
-        _in_audio_order(manager, lambda: _end_held_turn(websocket, manager, engine, stt_engine, preview))
+        await _in_audio_order(websocket, manager, lambda: _end_held_turn(websocket, manager, engine, stt_engine, preview))
 
 
-def _in_audio_order(manager: ConnectionManager, action: Callable[[], None]) -> None:
-    """Run `action` after every microphone chunk the hub was handed before this call; at once when there is no hub."""
+async def _in_audio_order(websocket: WebSocket, manager: ConnectionManager, action: Callable[[], None]) -> None:
+    """Run `action` after every microphone chunk the hub was handed before this call; at once when there is no hub (no
+    audio can be ahead of it). A hub that is not running would hold the action in its queue until audio pushed it out,
+    so the client is told instead."""
     hub = manager.hub
     if hub is None:
         action()
-    else:
+    elif hub.is_running:
         hub.run_in_order(action)
+    else:
+        manager.warn_audio_pipeline_down("is not running")
+        await manager.send_error(websocket, "the audio pipeline is not running")
 
 
 def _start_held_turn(websocket: WebSocket, manager: ConnectionManager) -> None:
@@ -345,7 +350,11 @@ async def _handle_frame(
         pcm_data = raw_msg["bytes"]
         manager.on_audio_frame(pcm_data)
         hub = manager.hub
-        if hub is not None:
+        if hub is None:
+            manager.warn_audio_pipeline_down("is not attached")
+        elif not hub.is_running:
+            manager.warn_audio_pipeline_down("is not running")
+        else:
             # From here the hub's consumer decides everything: speech, barge-in, the end of the turn.
             hub.feed_browser(pcm_data)
 
