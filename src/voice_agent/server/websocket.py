@@ -225,7 +225,7 @@ async def handle_client_text_message(
         if not _owns_microphone(manager, websocket, "voice_start"):
             return
         # In order with the audio sent before it, so the recording starts at the press and not before.
-        _in_audio_order(manager, lambda: _start_held_turn(manager))
+        _in_audio_order(manager, lambda: _start_held_turn(websocket, manager))
 
     elif isinstance(msg, SetCadenceMessage):
         manager.set_cadence(msg.cadence)
@@ -295,9 +295,12 @@ def _in_audio_order(manager: ConnectionManager, action: Callable[[], None]) -> N
         hub.run_in_order(action)
 
 
-def _start_held_turn(manager: ConnectionManager) -> None:
+def _start_held_turn(websocket: WebSocket, manager: ConnectionManager) -> None:
     """Push-to-talk pressed: stop whatever is speaking, record from now on, and let only the client end the turn. The
-    server's silence detection is switched off for it (the hold), up to one utterance's length."""
+    server's silence detection is switched off for it (the hold), up to one utterance's length. Ownership is checked
+    again here: the microphone may have moved to another tab while this waited behind the audio before it."""
+    if not _owns_microphone(manager, websocket, "voice_start"):
+        return
     manager.trigger_barge_in()
     manager.clear_audio_turn()  # the turn is everything since the press: not the pre-roll, not what came before
     manager.session.hold_deadline(MAX_UTTERANCE_S)
@@ -307,7 +310,10 @@ def _end_held_turn(
     websocket: WebSocket, manager: ConnectionManager, engine: Optional[Any], stt_engine: Optional[Any], preview: str
 ) -> None:
     """The client is done recording, so the hold ends and the turn ends here, on its Stop; the normal deadline only
-    runs if Stop never comes and the hold's cap passes."""
+    runs if Stop never comes and the hold's cap passes. Ownership is checked again, as in `_start_held_turn`: a Stop
+    from a tab that lost the microphone must not end the new owner's turn."""
+    if not _owns_microphone(manager, websocket, "voice_end"):
+        return
     manager.session.release_deadline_hold()
     if manager.state not in LISTENING_STATES:
         # The turn ended before the client's Stop (silence, a typed question, a navigation). The client is waiting on a

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fakes import FakeLLM, FakeSearch, FakeTts, RecordingSocket, wait_for_state, wait_until
+from voice_agent.audio.hub import AudioHub
 from voice_agent.orchestrator.state_machine import SessionState
 from voice_agent.server.app import create_app
 from voice_agent.server.connection_manager import ConnectionManager
@@ -230,4 +231,61 @@ async def test_a_push_to_talk_hold_ends_with_the_tab_that_made_it() -> None:
     assert not manager.session.deadline_held
     assert manager.accumulator.flush() is None  # the departed tab's half-recorded turn is not the next owner's
     await wait_for_state(manager.session, "PAUSED")  # the normal deadline runs, instead of 30 s of listening to nobody
+    await manager.tasks.cancel_all()
+
+
+# --- the microphone moves to another tab while a turn is under way -------------------------------------------------
+
+
+async def hub_rig() -> tuple[ConnectionManager, AudioHub, RecordingSocket, RecordingSocket]:
+    manager = ConnectionManager(session=SessionState(listen_deadline_s=30.0, followup_window_s=30.0))
+    hub = AudioHub(manager, settings=Settings(), on_utterance=lambda utterance: None)
+    manager.attach_hub(hub)
+    hub.start()
+    owner, other = await tabs(manager, 2)
+    return manager, hub, owner, other
+
+
+async def test_a_claim_while_a_push_to_talk_turn_is_held_releases_the_hold_and_drops_the_turn() -> None:
+    manager, hub, owner, other = await hub_rig()
+    await say(manager, owner, {"type": "voice_start"})
+    await hub.idle()
+    hub.feed_browser(LOUD * 6)
+    await hub.idle()
+    assert manager.state == "LISTENING" and manager.session.deadline_held
+    assert manager.accumulator.is_speaking
+
+    manager.claim_ownership(other, explicit=True)  # type: ignore[arg-type]  # the user picked the other tab as the microphone
+
+    assert not manager.session.deadline_held
+    assert manager.accumulator.flush() is None  # the old owner's half-recorded turn is not the new owner's
+    manager.session.transition("PAUSED", "test over")
+    await hub.close()
+    await manager.tasks.cancel_all()
+
+
+async def test_a_voice_start_still_waiting_for_the_audio_before_it_is_dropped_when_the_microphone_moves() -> None:
+    manager, hub, owner, other = await hub_rig()
+    await say(manager, owner, {"type": "voice_start"})  # queued behind the audio; the consumer has not run yet
+
+    manager.claim_ownership(other, explicit=True)  # type: ignore[arg-type]
+    await hub.idle()
+
+    assert manager.state == "PAUSED" and not manager.session.deadline_held  # the old owner's press did nothing
+    await hub.close()
+    await manager.tasks.cancel_all()
+
+
+async def test_a_voice_end_still_waiting_when_the_microphone_moves_does_not_end_the_listening_in_progress() -> None:
+    manager, hub, owner, other = await hub_rig()
+    owner.app = object()  # type: ignore[attr-defined]  # what ending a turn needs of a connection
+    await say(manager, owner, {"type": "voice_start"})
+    await hub.idle()
+    await say(manager, owner, {"type": "voice_end"})  # queued: the consumer has not run it yet
+    manager.claim_ownership(other, explicit=True)  # type: ignore[arg-type]  # the session goes on listening, for the new owner
+    await hub.idle()
+
+    assert manager.state == "LISTENING"  # the old owner's Stop did not end the turn the new owner is in
+    manager.session.transition("PAUSED", "test over")
+    await hub.close()
     await manager.tasks.cancel_all()
