@@ -249,6 +249,91 @@ async def test_quick_changes_never_leave_two_servers_or_one_behind() -> None:
     assert tally.running == []
 
 
+def ready(server: Any, name: str) -> None:
+    """The server reports `ok` right now, as one does in the moment before the task that stops it gets to run."""
+    server.base_url = f"http://127.0.0.1:9/{name}"
+    server.api_key = f"{name}-key"
+    server._set("ok")
+
+
+def endpoint(engine: NarrationEngine) -> tuple[str, str, str, str]:
+    return (engine.llm.provider, engine.llm.base_url, engine.llm.api_key, engine.llm.model)
+
+
+async def test_a_server_that_gets_ready_after_the_provider_was_switched_away_never_repoints_the_client() -> None:
+    tally = StubTally(gate=asyncio.Event())
+    _, engine = make_engine(tally, provider="ollama")
+    engine.configure_llm(provider="builtin")
+    await until(lambda: tally.servers and tally.servers[0].running)
+
+    engine.configure_llm(provider="openai", base_url="https://api.example.com/v1", api_key="user-key", model="user-model")
+    ready(tally.servers[0], "old")  # it got there first: its start has not been cancelled yet
+    mine = ("openai", "https://api.example.com/v1", "user-key", "user-model")
+
+    assert endpoint(engine) == mine
+    await asyncio.sleep(0.1)
+    assert endpoint(engine) == mine
+    assert tally.running == []
+
+
+async def test_a_ready_server_does_not_repoint_a_client_that_is_on_another_provider() -> None:
+    """The check on the provider holds even where the server is still the current one."""
+    tally = StubTally(gate=asyncio.Event())
+    _, engine = make_engine(tally)
+    engine.start_builtin_if_selected()
+    await until(lambda: tally.servers and tally.servers[0].running)
+    engine.llm.update_config(provider="openai", base_url="https://api.example.com/v1", api_key="user-key", model="user-model")
+
+    ready(tally.servers[0], "builtin")
+
+    assert endpoint(engine) == ("openai", "https://api.example.com/v1", "user-key", "user-model")
+    await engine.stop_builtin()
+
+
+async def test_changing_the_model_while_loading_applies_only_the_new_servers_endpoint() -> None:
+    gate = asyncio.Event()
+    tally = StubTally(gate=gate)
+    _, engine = make_engine(tally)
+    applied: list[str] = []
+    update = engine.llm.update_config
+
+    def record(**fields: Any) -> None:
+        if fields.get("base_url"):
+            applied.append(fields["base_url"])
+        update(**fields)
+
+    engine.llm.update_config = record  # type: ignore[method-assign]
+    engine.start_builtin_if_selected()
+    await until(lambda: tally.servers and tally.servers[0].running)
+
+    engine.configure_llm(builtin_model="other")
+    ready(tally.servers[0], "tiny")  # the first one gets ready after the second was asked for
+    gate.set()
+    await until(lambda: engine.statuses().llm_status == "ok")
+
+    assert applied == ["http://127.0.0.1:9/other"]
+    assert (engine.llm.base_url, engine.llm.api_key, engine.llm.model) == ("http://127.0.0.1:9/other", "stub-key", "other")
+    await engine.stop_builtin()
+
+
+async def test_two_changes_before_either_runs_leave_exactly_the_last_server() -> None:
+    tally = StubTally()
+    _, engine = make_engine(tally)
+    engine.start_builtin_if_selected()
+    await until(lambda: engine.statuses().llm_status == "ok")
+    first = tally.servers[0]
+
+    engine.configure_llm(builtin_model="other")
+    engine.configure_llm(builtin_model="tiny")  # the first change has not run yet
+    await until(lambda: len(tally.servers) == 3 and tally.servers[2].status == "ok")
+
+    assert first.stops == 1  # the one that was running is stopped even though the task that replaced it was replaced
+    assert not tally.servers[1].started  # the middle one was never started
+    assert tally.running == [tally.servers[2]]
+    assert tally.most_running == 1
+    await engine.stop_builtin()
+
+
 # --- no process outlives the app ---------------------------------------------------------------------------------------
 
 

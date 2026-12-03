@@ -154,6 +154,8 @@ class NarrationEngine:
         # back to when the provider is switched away from it. The task that starts or stops it is called "builtin".
         self._builtin_factory = builtin_factory if builtin_factory is not None else self._new_builtin_server
         self._builtin: Optional[BuiltinServer] = None
+        self._retired_builtin: List[BuiltinServer] = []  # let go of, not yet stopped
+        self._builtin_ops: List["asyncio.Task[Any]"] = []  # the tasks that start and stop servers, oldest first
         self._builtin_model = self.settings.builtin_model
         self._external_endpoint: dict[str, Any] = {
             "base_url": self.settings.llm_base_url,
@@ -268,50 +270,72 @@ class NarrationEngine:
     def start_builtin_if_selected(self) -> None:
         """When the app starts with the built-in provider, start its server. Returns at once: the server loads in a
         background task, and until it is `ok` questions are answered from the book."""
-        if self.llm.provider == "builtin" and self._builtin is None and self.manager.tasks.get("builtin") is None:
+        if self.llm.provider == "builtin" and self._builtin is None and not self._live_builtin_ops():
             self._schedule_builtin(self._builtin_model)
 
-    def _schedule_builtin(self, model_id: Optional[str]) -> None:
-        """Queue the change: stop what runs, then start `model_id` (nothing when None). Each change waits for the one
-        before it, so two quick changes never leave two servers."""
-        previous = self.manager.tasks.get("builtin")
-        self.manager.tasks.spawn(self._apply_builtin(previous, model_id), "builtin")
+    def _live_builtin_ops(self) -> List["asyncio.Task[Any]"]:
+        self._builtin_ops = [task for task in self._builtin_ops if not task.done()]
+        return self._builtin_ops
 
-    async def _apply_builtin(self, previous: Optional["asyncio.Task[Any]"], model_id: Optional[str]) -> None:
-        if previous is not None and not previous.done():
-            previous.cancel()  # a start that is still loading: its handler kills the child
-            await asyncio.wait({previous})  # `wait`, not `wait_for`: this task may be cancelled meanwhile
-        old, self._builtin = self._builtin, None
-        if old is not None:
-            await old.stop()
-        if model_id is None:
-            self.manager.refresh_statuses()
-            return
-        server = self._builtin_factory(model_id)
-        server.on_change = self._on_builtin_change
+    def _schedule_builtin(self, model_id: Optional[str]) -> None:
+        """Replace the built-in server with one for `model_id` (with none when it is None), in the background.
+
+        The change is made here and now, before anything is awaited: the old server is let go of, and the new one (not
+        started yet) takes its place. Whatever the old one reports from now on is ignored, so a server that becomes ready
+        a moment after it was replaced can never point the client at itself. The task then waits for the earlier
+        changes to end, stops the servers that were let go of, and starts the new one.
+        """
+        if self._builtin is not None:
+            self._retired_builtin.append(self._builtin)
+        server: Optional[BuiltinServer] = None
+        if model_id is not None:
+            server = self._builtin_factory(model_id)
+            server.on_change = self._on_builtin_change
         self._builtin = server
-        self.manager.refresh_statuses()
-        await server.start()
+        earlier = list(self._live_builtin_ops())
+        task = self.manager.tasks.spawn(self._apply_builtin(earlier, server), "builtin")
+        self._builtin_ops.append(task)
+
+    async def _apply_builtin(self, earlier: List["asyncio.Task[Any]"], server: Optional[BuiltinServer]) -> None:
+        for task in earlier:
+            task.cancel()  # a start that is still loading: its handler kills the child
+        if earlier:
+            await asyncio.wait(earlier)  # `wait`, not `wait_for`: this task may be cancelled meanwhile
+        await self._stop_retired_builtin()
+        if server is not None and server is self._builtin:  # a newer change may already have replaced it
+            self.manager.refresh_statuses()
+            await server.start()
+        else:
+            self.manager.refresh_statuses()
+
+    async def _stop_retired_builtin(self) -> None:
+        """Stop every server that was let go of. Any task may do it and a cancel may cut it short, so the list is the
+        one record of what still runs: a server leaves it only as its stop begins, and a stop ends the process even when
+        it is cancelled."""
+        while self._retired_builtin:
+            await self._retired_builtin.pop().stop()
 
     def _on_builtin_change(self, server: BuiltinServer) -> None:
         """The server's status changed. Once it is `ok` the client is pointed at it; the HUD is told, once, if anything
         it shows changed."""
         if server is not self._builtin:
-            return  # an old server reporting on its way out
-        if server.status == "ok" and server.base_url and server.api_key:
+            return  # a server that was replaced, reporting on its way out
+        if server.status == "ok" and server.base_url and server.api_key and self.llm.provider == "builtin":
             self.llm.update_config(base_url=server.base_url, api_key=server.api_key, model=server.model_id)
             self._llm_status = "ok"  # a new endpoint: what the old one did says nothing about it
         self.manager.refresh_statuses()
 
     async def stop_builtin(self) -> None:
         """Stop the built-in server and wait until its process is gone. For the app's shutdown."""
-        task = self.manager.tasks.get("builtin")
-        if task is not None:
+        tasks = self._live_builtin_ops()
+        for task in tasks:
             task.cancel()
-            await asyncio.wait({task})
-        server, self._builtin = self._builtin, None
-        if server is not None:
-            await server.stop()
+        if tasks:
+            await asyncio.wait(tasks)
+        if self._builtin is not None:
+            self._retired_builtin.append(self._builtin)
+            self._builtin = None
+        await self._stop_retired_builtin()
 
     def _model_available(self) -> bool:
         """Whether a question can be put to a model now. The built-in model is not until its server answers."""

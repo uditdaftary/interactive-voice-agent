@@ -119,6 +119,7 @@ class StubServer:
         self.api_key: str | None = None
         self.on_change: Callable[["StubServer"], None] | None = None
         self.running = False
+        self.started = False
         self.stops = 0
         self._outcome = outcome
         self._gate = gate
@@ -133,6 +134,7 @@ class StubServer:
             self.on_change(self)
 
     async def start(self) -> None:
+        self.started = True
         self._tally.begin(self)
         try:
             if self._gate is not None:
