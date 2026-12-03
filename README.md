@@ -79,7 +79,7 @@ Open `http://localhost:8000/`. The server starts with a built-in excerpt titled 
 
 ## What works offline
 
-- **pyttsx3, with no network fallback**: `VOICE_AGENT_TTS_PRIMARY=pyttsx3` and `VOICE_AGENT_TTS_FALLBACKS=` (empty). Local SAPI5 on Windows, and eSpeak on Linux (see below). With the fallbacks empty, a pyttsx3 failure leaves that sentence without audio, and Edge TTS, which needs the network, is never tried. The default fallbacks would try Edge TTS.
+- **pyttsx3, with no network fallback**: `VOICE_AGENT_TTS_PRIMARY=pyttsx3` and `VOICE_AGENT_TTS_FALLBACKS=none`. Local SAPI5 on Windows, and eSpeak on Linux (see below). With `none`, a pyttsx3 failure gives no audio for that sentence and logs a warning, and Edge TTS, which needs the network, is never tried. The default fallbacks would try Edge TTS. `none` is the value to use on Windows, where cmd and PowerShell cannot set an empty variable.
 - **Whisper from the cache**: the default STT once `tiny.en` is downloaded.
 - **Moonshine Tiny with its model files**: `VOICE_AGENT_STT_BACKEND=moonshine` and the model folder in `VOICE_AGENT_MOONSHINE_MODEL_DIR`.
 - **A local OpenAI-compatible server** on this machine, Ollama by default, or any server that speaks the same API: `VOICE_AGENT_LLM_BASE_URL` and `VOICE_AGENT_LLM_MODEL`.
@@ -171,7 +171,7 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_WEB_SEARCH` | `true` | Ground answers with DuckDuckGo results; `0`, `false` or `no` turns it off |
 | `VOICE_AGENT_STT_INITIAL_PROMPT` | empty | Names or terms that bias Whisper decoding |
 | `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`: the backend tried first |
-| `VOICE_AGENT_TTS_FALLBACKS` | `edge,pyttsx3` | Comma list of `edge`, `pyttsx3` or `pocket`, tried in order after the primary; a name equal to the primary is skipped. Empty means no fallbacks, so a failing primary gives no audio. For offline use: `VOICE_AGENT_TTS_PRIMARY=pyttsx3` with `VOICE_AGENT_TTS_FALLBACKS=` |
+| `VOICE_AGENT_TTS_FALLBACKS` | `edge,pyttsx3` | Comma list of `edge`, `pyttsx3` or `pocket`, tried in order after the primary; a name equal to the primary is skipped. `none` means no fallbacks, so a failing primary gives no audio (an empty value also means none, but Windows shells cannot set one). Refused if `none` is mixed with names. For offline use: `VOICE_AGENT_TTS_PRIMARY=pyttsx3` with `VOICE_AGENT_TTS_FALLBACKS=none` |
 | `VOICE_AGENT_STT_BACKEND` | `whisper` | `whisper` or `moonshine`; the backend the server transcribes with |
 | `VOICE_AGENT_MOONSHINE_MODEL_DIR` | `models/stt/moonshine-tiny-en-int8` | Folder with the Moonshine model files |
 | `VOICE_AGENT_BARGE_IN_LISTEN_S` | `8.0` | Seconds the app waits for you after an interruption before it goes back to what it was doing; extended while you speak. After a click on Speak, the turn ends when you click Stop; only if Stop never comes does the wait start, after 30 seconds |

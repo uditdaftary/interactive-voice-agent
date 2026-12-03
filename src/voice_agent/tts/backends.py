@@ -415,4 +415,6 @@ def build_tts(primary: str = "edge", fallbacks: Sequence[str] = DEFAULT_TTS_FALL
         if name not in _BACKEND_FACTORIES:
             raise ValueError(f"unknown TTS backend {name!r}; expected one of {sorted(_BACKEND_FACTORIES)}")
     order = list(dict.fromkeys((primary, *fallbacks)))
+    # Names only: the chain is logged once, when the narration engine builds it.
+    logger.info("TTS chain: %s", ", ".join(order))
     return ChainedTts([_BACKEND_FACTORIES[name]() for name in order])

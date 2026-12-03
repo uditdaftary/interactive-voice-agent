@@ -109,14 +109,23 @@ def _one_of(env_name: str, raw: str | None, default: str, names: tuple[str, ...]
     return name
 
 
+# Windows cmd and PowerShell delete a variable rather than set it empty, so `none` is the spelling that means no fallbacks there.
+_NO_FALLBACKS = "none"
+
+
 def _tts_fallbacks(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
-    """A comma list of TTS backend names. Blank entries are dropped, so an empty value means no fallbacks."""
+    """A comma list of TTS backend names, tried in order after the primary. `none` (any case), an empty value, or only commas and
+    spaces mean no fallbacks. `none` mixed with names is refused, since it cannot be both."""
     if raw is None:
         return default
     names = tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    if names == (_NO_FALLBACKS,):
+        return ()
+    if _NO_FALLBACKS in names:
+        raise ValueError(f"VOICE_AGENT_TTS_FALLBACKS cannot mix {_NO_FALLBACKS!r} with backend names; got {raw!r}")
     for name in names:
         if name not in TTS_BACKEND_NAMES:
-            raise ValueError(f"VOICE_AGENT_TTS_FALLBACKS must be a comma list of {', '.join(TTS_BACKEND_NAMES)}; got {raw!r}")
+            raise ValueError(f"VOICE_AGENT_TTS_FALLBACKS must be a comma list of {', '.join(TTS_BACKEND_NAMES)}, or none; got {raw!r}")
     return names
 
 

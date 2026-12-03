@@ -141,6 +141,28 @@ def test_build_tts_rejects_an_unknown_fallback() -> None:
         build_tts("edge", ("espeak",))
 
 
+@pytest.mark.parametrize("raw", ["none", "NONE", " none ", "", ",", " , "])
+def test_tts_fallbacks_none_or_empty_means_no_fallbacks(raw: str) -> None:
+    settings = load_settings({"VOICE_AGENT_TTS_PRIMARY": "pyttsx3", "VOICE_AGENT_TTS_FALLBACKS": raw})
+
+    assert settings.tts_fallbacks == ()
+    assert [backend.name for backend in build_tts(settings.tts_primary, settings.tts_fallbacks).backends] == ["pyttsx3"]
+
+
+@pytest.mark.parametrize("raw", ["none,edge", "edge,none", "NONE, pyttsx3"])
+def test_tts_fallbacks_none_cannot_be_mixed_with_names(raw: str) -> None:
+    with pytest.raises(ValueError, match="VOICE_AGENT_TTS_FALLBACKS"):
+        load_settings({"VOICE_AGENT_TTS_FALLBACKS": raw})
+
+
+def test_build_tts_logs_the_chain_by_backend_name(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="voice_agent.tts.backends")
+
+    build_tts("pyttsx3", ("edge",))
+
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.INFO] == ["TTS chain: pyttsx3, edge"]
+
+
 class FakeCommunicate:
     """Stands in for edge_tts.Communicate: one audio chunk between two word boundaries, at 0 s and 0.5 s."""
 
