@@ -479,10 +479,11 @@ async def test_a_model_change_replaces_the_process_and_a_provider_switch_ends_it
         await until(lambda: engine._builtin is not first and engine._builtin is not None and engine._builtin.status == "ok", seconds=30)
         second = engine._builtin
         assert second is not None and second.pid is not None and second.pid != first_pid
+        second_pid = second.pid  # the server forgets its pid once it has stopped
         assert not pid_alive(first_pid)
 
         engine.configure_llm(provider="ollama")
-        await until(lambda: engine._builtin is None and not pid_alive(second.pid), seconds=30)  # it is let go, then stopped
+        await until(lambda: engine._builtin is None and not pid_alive(second_pid), seconds=30)  # it is let go, then stopped
         assert engine.llm.base_url == EXTERNAL["llm_base_url"]
     finally:
         await engine.stop_builtin()
