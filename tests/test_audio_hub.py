@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from fakes import FakeDriver, FakeInputStream, RecordingSocket
-from voice_agent.audio.hub import FRAME_SAMPLES, QUEUE_BOUND, AudioHub, to_pcm16
+from voice_agent.audio.hub import FRAME_SAMPLES, QUEUE_BOUND, AudioHub, normalize_audio, to_pcm16
 from voice_agent.orchestrator.state_machine import SessionState
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.settings import Settings
@@ -353,6 +353,72 @@ async def test_a_change_of_owner_ends_the_old_owners_audio(rig: Rig) -> None:
     await rig.hub.idle()
 
     assert rig.state == "NARRATING"  # the new owner did not hear it
+
+
+# --- sample scaling ------------------------------------------------------------------------------------------------
+
+
+def rms_of(samples: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+
+
+@pytest.mark.parametrize("peak", [1, 20, 200, 256, 257, 1000, 20000])
+def test_a_host_block_keeps_its_level_whatever_its_size(peak: int) -> None:
+    """The host stream delivers int16 shaped (480, 1). The scale comes from the type, so a quiet room (peak under 256)
+    is not read as full-scale speech."""
+    rng = np.random.default_rng(1)
+    block = rng.integers(-peak, peak + 1, size=(480, 1)).astype(np.int16)
+
+    normalized = normalize_audio(block)
+
+    assert normalized.shape == (480,)
+    assert rms_of(normalized) == pytest.approx(rms_of(block) / 32768.0, rel=1e-4)
+
+
+def test_a_quiet_int16_block_reads_about_minus_49_dbfs() -> None:
+    rng = np.random.default_rng(2)
+    block = rng.integers(-200, 201, size=(480, 1)).astype(np.int16)
+
+    assert 0.003 < rms_of(normalize_audio(block)) < 0.0045  # 200 / sqrt(3) / 32768 = 0.0035
+
+
+@pytest.mark.parametrize(
+    ("block", "full_scale"),
+    [
+        (np.full((480, 2), 16384, dtype=np.int16), 32768.0),  # two channels are mixed down
+        (np.full((2, 480), 16384, dtype=np.int16), 32768.0),  # channels first
+        (np.full(480, 2**30, dtype=np.int32), 2.0**31),
+        (np.full(480, 192, dtype=np.uint8), 128.0),  # 8-bit audio is centred on 128
+    ],
+)
+def test_every_integer_type_is_scaled_by_its_own_full_scale(block: np.ndarray, full_scale: float) -> None:
+    normalized = normalize_audio(block)
+
+    assert normalized.shape == (480,)
+    assert normalized == pytest.approx(0.5, abs=1e-6)
+
+
+def test_float_audio_is_not_rescaled_by_its_size() -> None:
+    """A float block is already in [-1, 1]; numbers that look int16-sized are clipped, not divided down."""
+    assert normalize_audio(np.full(480, 0.25, dtype=np.float32)) == pytest.approx(0.25)
+    assert normalize_audio(np.full(480, 300.0, dtype=np.float32)) == pytest.approx(1.0)
+
+
+async def test_a_quiet_host_stream_never_starts_a_barge_in() -> None:
+    """The review's scenario: host source, quiet room, blocks of int16 (480, 1) with a peak of 200."""
+    driver = FakeDriver()
+    rig = host_rig(driver)
+    await rig.hub.set_source("host")
+    rig.manager.session.transition("NARRATING", "test")
+    rng = np.random.default_rng(3)
+    stream = driver.streams[0]
+
+    for _ in range(100):  # three seconds of room noise
+        await deliver(rig, stream, rng.integers(-200, 201, size=(480, 1)).astype(np.int16))
+
+    assert rig.state == "NARRATING"
+    assert rig.manager.generation == 0
+    await finish(rig)
 
 
 # --- the meter -----------------------------------------------------------------------------------------------------

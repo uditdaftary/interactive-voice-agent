@@ -48,8 +48,10 @@ def normalize_audio(data: Any) -> np.ndarray:
 
     - Handles bytes, bytearray, memoryview, and numpy arrays.
     - Truncates odd byte lengths.
+    - Scales by the sample type, before anything is averaged: signed integers by their full scale (int16 by 32768),
+      unsigned integers around their midpoint, floats not at all (they are already in [-1, 1]). The size of the
+      numbers is never used to guess the type: a quiet int16 block must stay quiet.
     - Downmixes multi-channel stereo / 2D arrays to 1D mono.
-    - Converts int16 to float32 [-1.0, 1.0].
     - Replaces NaNs and Infs with 0.0.
     """
     if data is None:
@@ -77,16 +79,18 @@ def normalize_audio(data: Any) -> np.ndarray:
     if arr.size == 0:
         return np.empty(0, dtype=np.float32)
 
+    if arr.dtype.kind == "i":
+        arr = arr.astype(np.float32) / float(2 ** (arr.dtype.itemsize * 8 - 1))
+    elif arr.dtype.kind == "u":
+        half = float(2 ** (arr.dtype.itemsize * 8 - 1))
+        arr = (arr.astype(np.float32) - half) / half
+    else:
+        arr = arr.astype(np.float32)
+
     if arr.ndim > 1:
         arr = np.mean(arr, axis=0) if arr.shape[0] < arr.shape[1] else np.mean(arr, axis=-1)
     arr = arr.flatten()
     arr = np.nan_to_num(arr, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-
-    if np.issubdtype(arr.dtype, np.integer):
-        return arr.astype(np.float32) / 32768.0
-    arr = arr.astype(np.float32)
-    if float(np.max(np.abs(arr))) > 256.0:  # int16-sized numbers in a float array
-        arr = arr / 32768.0
     return np.clip(arr, -1.0, 1.0)
 
 
