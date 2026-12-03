@@ -68,3 +68,6 @@ desktop.ini
 
 # Voice-clone reference clips stay local (character voices from third-party media)
 models/voices/*.wav
+
+# Built-in model: the server's log (the app writes it when this folder exists)
+logs/

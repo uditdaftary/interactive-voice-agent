@@ -1,0 +1,295 @@
+"""The supervisor of the built-in model's llama-server, driven through `fake_llama_server.py`.
+
+Two tests here spawn the fake server in the default suite (three more spawns are in test_builtin_wiring.py, which makes the
+default suite's five). The restart test starts four and the timeout test one; both are marked `slow`
+(run them with `-m slow -k builtin_server`). Everything else here, and the logic of the restart policy, runs without
+starting a process.
+"""
+
+import asyncio
+import socket
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from builtin_fixtures import (
+    WEIGHTS,
+    fake_launcher,
+    make_manifest,
+    make_ready_root,
+    pid_alive,
+)
+
+from voice_agent.builtin import server as server_module
+from voice_agent.builtin.manifest import Manifest, model_path, server_dir, server_exe
+from voice_agent.builtin.server import MISSING_DETAIL, RESTART_BACKOFF_S, BuiltinServer
+
+
+@pytest.fixture(autouse=True)
+def quick_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server_module, "HEALTH_POLL_S", 0.02)
+    monkeypatch.setattr(server_module, "WATCH_POLL_S", 0.02)
+
+
+@pytest.fixture
+def manifest() -> Manifest:
+    return make_manifest()
+
+
+@pytest.fixture
+def root(tmp_path: Path, manifest: Manifest) -> Path:
+    return make_ready_root(tmp_path / "repo", manifest)
+
+
+def make_server(root: Path, manifest: Manifest, model_id: str = "tiny", **overrides: Any) -> BuiltinServer:
+    options: dict[str, Any] = {
+        "backend": "cpu",
+        "start_timeout_s": 20.0,
+        "root": root,
+        "manifest": manifest,
+        "launcher": fake_launcher(),
+        "log_dir": root,  # an existing folder, so no temp file is made
+    }
+    options.update(overrides)
+    return BuiltinServer(model_id, **options)
+
+
+async def until(condition: Callable[[], bool], seconds: float = 15.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out waiting for a condition"
+        await asyncio.sleep(0.02)
+
+
+def port_accepts(port: int) -> bool:
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+class ExitedProcess:
+    """What `subprocess.Popen` returns for a child that has already exited: nothing is spawned."""
+
+    def __init__(self, returncode: int = 9) -> None:
+        self.returncode = returncode
+        self.pid = 0
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def kill(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
+class PopenSpy:
+    """Stands in for `subprocess.Popen`: records each call and returns an exited process."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def __call__(self, command: list[str], **kwargs: Any) -> ExitedProcess:
+        self.calls.append((command, kwargs))
+        return ExitedProcess()
+
+
+# ------------------------------------------------------ nothing is spawned without the files
+
+
+@pytest.mark.parametrize("damage", ["no weights", "wrong weights", "no server folder", "planted file in the folder"])
+async def test_missing_or_unverified_files_give_missing_and_spawn_nothing(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    spy = PopenSpy()
+    monkeypatch.setattr(server_module.subprocess, "Popen", spy)
+    weights = model_path("tiny", root, manifest)
+    folder = server_dir("cpu", root, manifest)
+    if damage == "no weights":
+        weights.unlink()
+    elif damage == "wrong weights":
+        weights.write_bytes(b"x" * len(WEIGHTS["tiny"]))  # the right size, the wrong bytes
+    elif damage == "no server folder":
+        server_exe("cpu", root, manifest).unlink()
+    else:
+        (folder / "ggml-planted.dll").write_bytes(b"evil")  # llama-server would load it
+    seen: list[tuple[str, str]] = []
+    server = make_server(root, manifest, on_change=lambda s: seen.append((s.status, s.detail)))
+
+    await server.start()
+
+    assert (server.status, server.detail) == ("missing", MISSING_DETAIL)
+    assert "python -m voice_agent.builtin fetch" in server.detail
+    assert spy.calls == []
+    assert server.pid is None
+    assert seen == [("missing", MISSING_DETAIL)]  # `loading` was the starting value, so it is not a change
+
+
+# ------------------------------------------------------------------------ the command line
+
+
+async def test_the_command_binds_loopback_keeps_the_key_out_of_argv_and_uses_the_models_arguments(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = PopenSpy()
+    monkeypatch.setattr(server_module.subprocess, "Popen", spy)
+    await make_server(root, manifest, launcher=None, backend="cpu").start()
+    await make_server(root, manifest, launcher=None, backend="cuda").start()
+    await make_server(root, manifest, launcher=None, backend="cpu").start()
+
+    (cpu, cpu_kwargs), (cuda, cuda_kwargs), (_, third_kwargs) = spy.calls
+    assert cpu[0] == str(server_exe("cpu", root, manifest))
+    assert cuda[0] == str(server_exe("cuda", root, manifest))
+    assert cpu[1:3] == ["-c", "8192"]  # the CPU build gets no GPU flags
+    assert cuda[1:5] == ["-ngl", "99", "--reasoning", "off"]
+    for command in (cpu, cuda):
+        assert command[command.index("--host") + 1] == "127.0.0.1"
+        assert command[command.index("-m") + 1] == str(model_path("tiny", root, manifest))
+        assert "--no-webui" in command
+        assert command[command.index("-lv") + 1] == "3"  # no prompt text is logged at this level
+        assert "--api-key" not in command  # a command line is visible to every process of the user
+    key = cpu_kwargs["env"]["LLAMA_API_KEY"]
+    assert len(key) >= 32
+    assert all(key not in part for part in cpu)
+    assert len({key, cuda_kwargs["env"]["LLAMA_API_KEY"], third_kwargs["env"]["LLAMA_API_KEY"]}) == 3
+    ports = {c[c.index("--port") + 1] for c in (cpu, cuda)}
+    assert all(0 < int(port) < 65536 for port in ports)
+
+
+# --------------------------------------------------------------------- with a fake server
+
+
+async def test_a_process_that_exits_before_health_gives_error_with_its_code_and_last_log_line(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_LLAMA_EXIT_CODE", "3")
+    server = make_server(root, manifest)
+
+    await server.start()
+
+    assert server.status == "error"
+    assert "code 3" in server.detail
+    assert "refusing to start" in server.detail  # the last line the process wrote
+    assert server.pid is None
+    assert server.base_url is None
+    assert server.api_key is None
+
+
+async def test_cancelling_start_while_the_model_loads_leaves_no_process(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_LLAMA_HEALTH_DELAY_S", "60")  # /health says 503: still loading
+    server = make_server(root, manifest)
+    starting = asyncio.create_task(server.start())
+    await until(lambda: server.pid is not None)
+    pid = server.pid
+    assert pid is not None
+    assert pid_alive(pid)
+    assert server.status == "loading"
+
+    starting.cancel()
+    await asyncio.wait({starting})
+
+    assert starting.cancelled()
+    assert server.pid is None
+    assert not pid_alive(pid)
+    await server.stop()  # idempotent, and fine after a cancel
+    await server.stop()
+    assert server.status == "stopped"
+
+
+@pytest.mark.slow
+async def test_start_timeout_kills_the_child_and_reports_it(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_LLAMA_HEALTH_DELAY_S", "60")
+    server = make_server(root, manifest, start_timeout_s=0.6)
+    started = time.monotonic()
+
+    await server.start()
+
+    assert server.status == "error"
+    assert "did not become ready within 0.6 s" in server.detail
+    assert server.pid is None
+    assert time.monotonic() - started < 10
+
+
+# ------------------------------------------------------------ restart policy, no processes
+
+
+class CrashingProcess(ExitedProcess):
+    def __init__(self) -> None:
+        super().__init__(returncode=7)
+        self.pid = 4242
+
+
+def policy_server(clock: Callable[[], float], launches: list[str], *, window_s: float = 600.0) -> BuiltinServer:
+    """A server whose every launch 'succeeds' with a process that is already dead, so only the policy runs."""
+    server = BuiltinServer(
+        "tiny", backoff_s=(0.0, 0.0, 0.0), restart_window_s=window_s, clock=clock, manifest=make_manifest()
+    )
+
+    async def launch() -> bool:
+        launches.append("launch")
+        server._process = CrashingProcess()  # type: ignore[assignment]
+        server._set("ok")
+        return len(launches) < 50
+
+    server._launch = launch  # type: ignore[method-assign]
+    return server
+
+
+def test_the_restart_schedule_is_one_two_then_four_seconds() -> None:
+    assert RESTART_BACKOFF_S == (1.0, 2.0, 4.0)
+
+
+async def test_a_fourth_crash_within_the_window_stays_error() -> None:
+    launches: list[str] = []
+    seen: list[str] = []
+    server = policy_server(lambda: 0.0, launches)
+    server._on_change = lambda s: seen.append(s.status)
+
+    await server._supervise(CrashingProcess())  # type: ignore[arg-type]
+
+    assert len(launches) == 3  # four crashes, three restarts
+    assert server.status == "error"
+    assert "code 7" in server.detail
+    assert seen == ["error", "ok", "error", "ok", "error", "ok", "error"]
+
+
+async def test_crashes_spread_beyond_the_window_are_not_counted_together() -> None:
+    launches: list[str] = []
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 700.0  # every look at the clock is more than ten minutes after the last
+        return now[0]
+
+    server = policy_server(clock, launches)
+    await server._supervise(CrashingProcess())  # type: ignore[arg-type]
+    assert len(launches) == 50  # it keeps restarting until the test's own limit stops it
+
+
+# ------------------------------------------------------------- restart, real fake processes
+
+
+@pytest.mark.slow
+async def test_builtin_server_restarts_after_a_crash_and_gives_up_after_the_fourth(
+    root: Path, manifest: Manifest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spawn_log = tmp_path / "spawns.log"
+    monkeypatch.setenv("FAKE_LLAMA_SPAWN_LOG", str(spawn_log))
+    monkeypatch.setenv("FAKE_LLAMA_CRASH_AFTER", "1")  # dies right after answering the warm-up
+    server = make_server(root, manifest, backoff_s=(0.0, 0.0, 0.0))
+
+    await server.start()
+    assert server.status == "ok"
+    await until(lambda: server.status == "error" and server._watch is not None and server._watch.done(), seconds=30)
+
+    assert spawn_log.read_text().count("started") == 4  # the first start and three restarts
+    assert "code 7" in server.detail
+    assert server.pid is None
+    await server.stop()
