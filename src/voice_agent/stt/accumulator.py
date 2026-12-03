@@ -8,6 +8,10 @@ import numpy as np
 MAX_UTTERANCE_S = 30.0
 # ~1000 ms of audio kept ahead of speech onset so initial plosives are not clipped.
 PRE_ROLL_CHUNKS = 25
+# The same lead in seconds, for the chunks of any size that a speech decision arrives with (see `feed`).
+PRE_ROLL_S = 1.0
+# A turn with less speech than this is a click or a cough, not something to transcribe.
+MIN_SPEECH_S = 0.15
 
 
 class SpeechTurnAccumulator:
@@ -33,6 +37,8 @@ class SpeechTurnAccumulator:
         self.is_speaking: bool = False
         self._armed: bool = True
         self._max_utterance_bytes = int(MAX_UTTERANCE_S * sample_rate) * 2
+        self._pre_roll_bytes_limit = int(PRE_ROLL_S * sample_rate) * 2
+        self._speech_samples = 0  # samples the detector called speech in the current turn
         self._speech_buffer: List[bytes] = []
         self._speech_bytes: int = 0
         self._pre_roll_buffer: List[bytes] = []
@@ -72,13 +78,76 @@ class SpeechTurnAccumulator:
         self.reset()
         return utterance
 
-    def feed(self, pcm_chunk: bytes, *, end_on_silence: bool = True) -> Optional[bytes]:
+    def feed(
+        self,
+        pcm_chunk: bytes,
+        is_speech: Optional[bool] = None,
+        *,
+        end_on_silence: bool = True,
+        turn_complete: bool = False,
+    ) -> Optional[bytes]:
         """Feed a 16-bit PCM chunk. Returns full utterance bytes when user finishes speaking.
+
+        `is_speech` is the speech detector's decision for this chunk, and `turn_complete` its report that the silence
+        that ends a turn has passed (counted in frames by the detector, so it does not depend on how fast the audio
+        arrives). Without `is_speech` the chunk is judged by its own energy and the clock, the way the page's
+        recordings are until the server detector takes them over.
 
         With `end_on_silence=False` a pause never ends the turn: a client that records until it says it is done
         (push-to-talk) owns the end, so a breath in the middle of a question must not cut it in half. The utterance
         cap still applies.
         """
+        if is_speech is not None:
+            return self._feed_decided(pcm_chunk, is_speech, end_on_silence, turn_complete)
+        return self._feed_by_energy(pcm_chunk, end_on_silence=end_on_silence)
+
+    def _keep_pre_roll_by_length(self, pcm_chunk: bytes) -> None:
+        self._pre_roll_buffer.append(pcm_chunk)
+        total = sum(len(chunk) for chunk in self._pre_roll_buffer)
+        while total > self._pre_roll_bytes_limit and len(self._pre_roll_buffer) > 1:
+            total -= len(self._pre_roll_buffer.pop(0))
+
+    def _feed_decided(self, pcm_chunk: bytes, is_speech: bool, end_on_silence: bool, turn_complete: bool) -> Optional[bytes]:
+        if not pcm_chunk or len(pcm_chunk) < 2:
+            return None
+        chunk = pcm_chunk[: len(pcm_chunk) - (len(pcm_chunk) % 2)]
+
+        if not self._armed:
+            self._keep_pre_roll_by_length(chunk)
+            return None
+
+        if not end_on_silence:
+            # A held turn: everything since the press is the turn, loud or not, so a quiet microphone still records.
+            if not self.is_speaking:
+                self.is_speaking = True
+                self._speech_buffer = []
+                self._speech_bytes = 0
+                self._pre_roll_buffer = []
+            self._append_to_speech(chunk)
+            return self._take_utterance() if self._speech_bytes >= self._max_utterance_bytes else None
+
+        if not self.is_speaking:
+            if not is_speech:
+                self._keep_pre_roll_by_length(chunk)
+                return None
+            self.is_speaking = True
+            self._speech_buffer = list(self._pre_roll_buffer)
+            self._speech_bytes = sum(len(c) for c in self._speech_buffer)
+            self._pre_roll_buffer = []
+            self._speech_samples = 0
+
+        self._append_to_speech(chunk)
+        if is_speech:
+            self._speech_samples += len(chunk) // 2
+        if self._speech_bytes >= self._max_utterance_bytes:
+            return self._take_utterance()
+        if turn_complete:
+            enough = self._speech_samples >= int(MIN_SPEECH_S * self.sample_rate)
+            utterance = self._take_utterance()
+            return utterance if enough else None
+        return None
+
+    def _feed_by_energy(self, pcm_chunk: bytes, *, end_on_silence: bool) -> Optional[bytes]:
         if not pcm_chunk or len(pcm_chunk) < 2:
             return None
 
@@ -175,3 +244,4 @@ class SpeechTurnAccumulator:
         self._speech_duration_ms = 0.0
         self._last_speech_time = 0.0
         self._speech_start_time = 0.0
+        self._speech_samples = 0
