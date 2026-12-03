@@ -5,11 +5,13 @@ Everything runs offline. Download tests talk to a stdlib HTTP server on 127.0.0.
 
 import dataclasses
 import hashlib
+import http.client
 import io
 import os
 import re
 import threading
 import types
+import urllib.request
 import zipfile
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -156,6 +158,12 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         range_header = self.headers.get("Range")
         self.server.requests.append((self.path, range_header))
+        if self.path in self.server.redirects:
+            self.send_response(302)
+            self.send_header("Location", self.server.redirects[self.path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = self.server.files.get(self.path)
         if body is None:
             self.send_error(404)
@@ -186,6 +194,7 @@ class _Server(ThreadingHTTPServer):
         self.requests: list[tuple[str, str | None]] = []
         self.failures: list[int] = []  # statuses to answer with before serving the body
         self.honour_range = True
+        self.redirects: dict[str, str] = {}  # path -> Location
 
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.server_address[1]}{path}"
@@ -281,6 +290,36 @@ def test_a_server_that_sends_too_much_is_cut_off(http_server: _Server, tmp_path:
 def test_plain_http_to_a_remote_host_is_refused_without_connecting(tmp_path: Path) -> None:
     with pytest.raises(FetchError, match="non-https"):
         download(_entry("m.bin", DATA, "http://example.com/m.bin"), tmp_path / "m.bin")
+
+
+@pytest.mark.parametrize("target", ["http://example.com/m.bin", "ftp://example.com/m.bin", "http://127.0.0.1:9/m.bin"])
+def test_a_redirect_that_leaves_https_is_refused_without_connecting(
+    http_server: _Server, tmp_path: Path, target: str
+) -> None:
+    # The first url may be loopback http (test manifests only); a redirect never gets that exception.
+    http_server.redirects["/m.bin"] = target
+    with pytest.raises(FetchError, match="non-https"):
+        download(_entry("m.bin", DATA, http_server.url("/m.bin")), tmp_path / "m.bin")
+    assert [path for path, _ in http_server.requests] == ["/m.bin"]  # no retry, no second hop
+    assert not (tmp_path / "m.bin.part").exists()
+
+
+def test_a_redirect_error_does_not_print_the_signed_query_string(http_server: _Server, tmp_path: Path) -> None:
+    http_server.redirects["/m.bin"] = "http://example.com/m.bin?sig=SECRET"
+    with pytest.raises(FetchError) as caught:
+        download(_entry("m.bin", DATA, http_server.url("/m.bin")), tmp_path / "m.bin")
+    assert "SECRET" not in str(caught.value)
+
+
+def test_an_https_redirect_is_followed_and_keeps_the_range_header() -> None:
+    handler = fetch_module._HttpsOnlyRedirects()
+    original = urllib.request.Request("https://github.com/x/m.bin", headers={"Range": "bytes=4000-"})
+    followed = handler.redirect_request(
+        original, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), "https://cdn.example.net/m.bin"
+    )
+    assert followed is not None
+    assert followed.full_url == "https://cdn.example.net/m.bin"
+    assert followed.get_header("Range") == "bytes=4000-"
 
 
 def test_progress_is_printed_every_five_percent(

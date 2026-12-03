@@ -20,7 +20,7 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Literal
+from typing import IO, Literal
 from urllib.parse import urlsplit
 
 from voice_agent.builtin.manifest import (
@@ -115,6 +115,23 @@ def _require_fetchable(url: str) -> None:
     raise FetchError(f"refusing a non-https url: {url!r}")  # plain http only for a local test server
 
 
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """GitHub and Hugging Face redirect to a CDN; a redirect must stay on https, whatever the first url was."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urlsplit(newurl).scheme != "https":
+            raise FetchError(f"refusing a redirect to a non-https url: {newurl.split('?')[0]!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _range_start(header: str | None) -> int | None:
     found = re.match(r"bytes (\d+)-", header or "")
     return int(found.group(1)) if found else None
@@ -131,7 +148,8 @@ def _stream_once(url: str, part: Path, size: int, name: str) -> None:
     headers = {"User-Agent": _USER_AGENT}
     if offset:
         headers["Range"] = f"bytes={offset}-"
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=TIMEOUT_S) as response:
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects)
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=TIMEOUT_S) as response:
         if offset and response.status == 206:
             if _range_start(response.headers.get("Content-Range")) != offset:
                 part.unlink()
