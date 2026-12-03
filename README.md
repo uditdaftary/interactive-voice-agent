@@ -17,12 +17,12 @@ Audiobook-style readers are one-way. If you want to ask "who is that character?"
 - **One listening tab**: the audio plays in one browser tab, and only that tab's microphone, Speak button and playback reports count. It is the tab that first sends microphone audio or picks the microphone, else the oldest one, so a tab without microphone permission still hears the narration. Other tabs get state and text, say "Audio is playing in another tab", and can take over with the Speak button. Pause, resume, next, previous, voice, cadence and typed questions work from any tab.
 - **Narration paced by the browser**: the browser reports each clip when it has finished playing. Narration stays one sentence ahead of what you hear (the next sentence is synthesized while the current one plays), the word cursor holds on the last word until the clip is done, and after an interruption a sentence you were partway through starts again about four words before where you stopped. If the browser never reports, narration pauses with an error after 30 seconds past the clip's estimated length; a reply goes on instead.
 - **Voice interruption**: the browser streams 16 kHz PCM over WebSocket. An energy-based turn accumulator keeps about one second of pre-roll so the first consonant is not clipped, ends a turn after a silence timeout, and caps a turn at 30 seconds. A barge-in bumps a generation counter, moves the session to `LISTENING`, resets the partial turn and tells the browser to stop playback.
-- **Speech recognition**: faster-whisper on CPU behind a backend protocol, with a speech judge that withholds output for audio that is too quiet or does not look like speech.
-- **Question answering**: BM25 passage retrieval over the loaded document with a boost for passages near the cursor, optional DuckDuckGo search grounding, and prompt sanitising. Answers come from a model behind an OpenAI-compatible endpoint, Ollama by default. If none is reachable the app says so instead of guessing.
-- **Speech synthesis**: Edge neural voices with per-character pitch and rate profiles, with `pyttsx3` as fallback.
+- **Speech recognition**: faster-whisper on CPU (`tiny.en`) by default, or Moonshine Tiny in a local worker process (`VOICE_AGENT_STT_BACKEND=moonshine`), behind one backend protocol. A speech judge withholds output for audio that is too quiet or does not look like speech.
+- **Question answering**: BM25 passage retrieval over the loaded document with a boost for passages near the cursor, optional DuckDuckGo search grounding, and prompt sanitising. Answers come from a model behind an OpenAI-compatible endpoint, Ollama by default. If no model is reachable, the app reads the closest passage aloud instead.
+- **Speech synthesis**: Edge neural voices with per-character pitch and rate profiles. If the primary backend fails, the chain tries the others in order, `edge` then `pyttsx3`. Pocket TTS is primary-only (`VOICE_AGENT_TTS_PRIMARY=pocket`).
 - **Local web UI**: a single-page dashboard served by the same FastAPI process, with live transcript, cursor, voice roster and telemetry over one WebSocket.
 - **Local-server safety**: loopback Host allowlist, same-origin checks on HTTP and WebSocket, JSON content-type enforcement, and validated request bodies.
-- **Audio building blocks with tests**: a thread-safe ring buffer whose drain applies a 2 ms fade and rejects stale writes by generation, a 30 ms-frame voice activity detector with DC blocking and an adaptive noise floor, a four-state barge-in state machine, and a microphone bridge that can read the host microphone through `sounddevice`. These are exercised by the tests and the terminal demo; the web server does not use them yet (see limitations).
+- **Audio building blocks with tests**: a thread-safe ring buffer whose drain applies a 2 ms fade and rejects stale writes by generation, a 30 ms-frame voice activity detector with DC blocking and an adaptive noise floor, a four-state barge-in state machine (`AgentStateMachine`), and a microphone bridge that can read the host microphone through `sounddevice`. The terminal demo uses the ring buffer and the state machine; the voice activity detector and the microphone bridge are used by the tests only. The web server uses none of the four (see limitations).
 - **Tests**: a default suite that runs without network access or model downloads, plus opt-in `network` and `slow` markers.
 
 ## Architecture
@@ -32,19 +32,19 @@ flowchart LR
     UI["Browser UI<br/>ui/index.html"] <-->|"JSON + audio over /ws"| WS["WebSocket router"]
     UI -->|"REST /api/*"| API["FastAPI app"]
     WS --> Acc["Turn accumulator<br/>(energy threshold)"]
-    Acc --> STT["STT backend<br/>faster-whisper"]
+    Acc --> STT["STT backend<br/>faster-whisper, or Moonshine (optional)"]
     STT --> Nar["Narration engine"]
     API --> Nar
     Nar --> Cur["Sentences + BM25 index"]
-    Nar --> LLM["Answerer<br/>built-in or OpenAI-compatible"]
-    Nar --> TTS["TTS chain<br/>edge-tts, pyttsx3"]
+    Nar --> LLM["Answerer<br/>OpenAI-compatible endpoint, or none (reads the closest passage)"]
+    Nar --> TTS["TTS chain<br/>edge-tts, pyttsx3, Pocket (optional)"]
     TTS --> WS
     WS --> Mgr["Connection manager<br/>(state, cursor, generation)"]
 ```
 
 During narration the engine synthesizes one sentence at a time, sends the audio to the browser, and advances a word cursor on a timer. When you speak, the turn accumulator collects the utterance and the speech recognizer transcribes it. The question is answered with passages retrieved around the cursor, the answer is spoken, and narration resumes.
 
-The separate audio building blocks (ring buffer, voice activity detector, state machine, microphone bridge, cursor tracker) are used by `run_agent.py` and their own tests rather than by this server path.
+The terminal demo (`run_agent.py`) uses the ring buffer, the `AgentStateMachine` and the cursor tracker. The web server uses the cursor tracker, the turn accumulator (`SpeechTurnAccumulator`) and the session state machine (`SessionState`). The voice activity detector and the microphone bridge are used by the tests only.
 
 ## Tech stack
 
@@ -59,16 +59,33 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-python -m pytest -q                # default suite of about 500 tests: no network, no model downloads
+python -m pytest -q                # default suite: no network, no model downloads
 ruff check .
 mypy
 
 python ui/serve.py                 # http://localhost:8000/ (optional port argument)
 ```
 
-Open `http://localhost:8000/`. The built-in sample story is loaded; use the playback controls to start or pause it, and use the interrupt box or the microphone button to ask a question. `python -m voice_agent.server.app` starts the same server. `python run_agent.py` runs a terminal demo of the barge-in and resume flow with a scripted answer and no audio.
+Open `http://localhost:8000/`. The server starts with a built-in excerpt titled "Night City: Santo Domingo Run" (`DEFAULT_STORY_SENTENCES` in `src/voice_agent/server/narration.py`). Use the playback controls to start or pause it, and use the interrupt box or the microphone button to ask a question. The page shows "No document loaded" until the first `/api/document` reply arrives, and keeps showing it if that request fails. Once the server reports its sentences, the excerpt is what the page shows. Uploading or pasting a document replaces the excerpt. `python -m voice_agent.server.app` starts the same server. `python run_agent.py` runs a terminal demo of the barge-in and resume flow with a scripted answer (`MockLLMClient`).
 
-Network needs on first use: Edge TTS and web search call out to the internet, and faster-whisper downloads its `tiny.en` model the first time it transcribes. To stay offline, set `VOICE_AGENT_TTS_PRIMARY=pyttsx3` and `VOICE_AGENT_WEB_SEARCH=false`, and use a pre-downloaded Whisper model. On Linux, `sounddevice` needs PortAudio (`libportaudio2`) and `pyttsx3` needs eSpeak.
+## What needs internet
+
+- **Edge TTS** (`edge-tts`): the default primary voice (`VOICE_AGENT_TTS_PRIMARY=edge`). It is also the second backend in the chain, tried when `pyttsx3` or `pocket` fails as primary. No setting removes it from the chain.
+- **Web search** (DuckDuckGo, `ddgs`): turned off with `VOICE_AGENT_WEB_SEARCH=false`.
+- **Web Speech preview**: audio goes to the browser's speech service (Chrome uses Google's). Off unless `VOICE_AGENT_WEB_SPEECH_PREVIEW=true`.
+- **faster-whisper model download**: `tiny.en` is loaded by name, so it is fetched on first use unless it is already in the Hugging Face cache. The app has no setting for a local model path. Moonshine (`VOICE_AGENT_STT_BACKEND=moonshine`) runs from local files instead.
+- **Pocket TTS weights**: loaded from Hugging Face when `VOICE_AGENT_TTS_PRIMARY=pocket`, and the cloning weights are gated (see Optional local voices).
+- **A hosted LLM**: when `VOICE_AGENT_LLM_BASE_URL` points at a remote endpoint. The app warns when an API key would go over plain `http://`.
+
+## What works offline
+
+- **pyttsx3**: `VOICE_AGENT_TTS_PRIMARY=pyttsx3`. Local SAPI5 on Windows, and eSpeak on Linux (see below). If it fails, the chain falls back to Edge TTS, which needs the network.
+- **Whisper from the cache**: the default STT once `tiny.en` is downloaded.
+- **Moonshine Tiny with its model files**: `VOICE_AGENT_STT_BACKEND=moonshine` and the model folder in `VOICE_AGENT_MOONSHINE_MODEL_DIR`.
+- **A local OpenAI-compatible server** on this machine, Ollama by default, or any server that speaks the same API: `VOICE_AGENT_LLM_BASE_URL` and `VOICE_AGENT_LLM_MODEL`.
+- **No model** (`none` provider): the closest passage is read aloud. The provider is not an environment variable. The app starts with `ollama`, so set `none` at runtime with `POST /api/config` and `"provider": "none"`, or from the UI.
+
+On Linux, `sounddevice` needs PortAudio (`libportaudio2`) and `pyttsx3` needs eSpeak.
 
 ## Language model setup
 
@@ -122,7 +139,7 @@ Settings are read from environment variables (see `.env.example`; the app does n
 | `VOICE_AGENT_LLM_API_KEY` | `local` | Bearer token for hosted providers; kept out of logged settings. Use an `https://` URL: the app warns when a key would go over plain `http://` to another machine |
 | `VOICE_AGENT_WEB_SEARCH` | `true` | Ground answers with DuckDuckGo results; `0`, `false` or `no` turns it off |
 | `VOICE_AGENT_STT_INITIAL_PROMPT` | empty | Names or terms that bias Whisper decoding |
-| `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`; the other backends are the fallbacks |
+| `VOICE_AGENT_TTS_PRIMARY` | `edge` | `edge`, `pyttsx3` or `pocket`. If the primary fails, the chain tries `edge` then `pyttsx3`, skipping the primary. Pocket is never a fallback |
 | `VOICE_AGENT_STT_BACKEND` | `whisper` | `whisper` or `moonshine`; the backend the server transcribes with |
 | `VOICE_AGENT_MOONSHINE_MODEL_DIR` | `models/stt/moonshine-tiny-en-int8` | Folder with the Moonshine model files |
 | `VOICE_AGENT_BARGE_IN_LISTEN_S` | `8.0` | Seconds the app waits for you after an interruption before it goes back to what it was doing; extended while you speak. After a click on Speak, the turn ends when you click Stop; only if Stop never comes does the wait start, after 30 seconds |
@@ -136,20 +153,21 @@ How long the server waits for the browser to report a clip played is `Settings.p
 
 Both optional backends are installed only through extras, so the base install and CI never need them.
 
-- **Pocket TTS** (`pip install -e ".[pocket]"`, which pulls in PyTorch): set `VOICE_AGENT_TTS_PRIMARY=pocket`. Each voice is cloned from `models/voices/<voice_id>.wav` on the CPU. The clips must be 16-bit PCM WAV. A voice without a file speaks in `v-male`, with a warning. The model loads on the first sentence. Its voice-cloning weights on Hugging Face (`kyutai/pocket-tts`) are gated: accept the licence on that page and log in with the Hugging Face CLI before first use. Without access the backend reports an error and the chain falls back to edge-tts or pyttsx3. Voice clips are never committed to this repository.
-- **Moonshine STT** (`pip install -e ".[moonshine]"`): set `VOICE_AGENT_STT_BACKEND=moonshine`. Place the Moonshine Tiny English int8 model files (`preprocess.onnx`, `encode.int8.onnx`, `uncached_decode.int8.onnx`, `cached_decode.int8.onnx`, `tokens.txt`) in `models/stt/moonshine-tiny-en-int8`, or point `VOICE_AGENT_MOONSHINE_MODEL_DIR` at them. A local worker process runs the model on the CPU and restarts after a failure.
+- **Pocket TTS** (`pip install -e ".[pocket]"`): set `VOICE_AGENT_TTS_PRIMARY=pocket`. Each voice is cloned from `models/voices/<voice_id>.wav` on the CPU. A voice without a file speaks in `v-male`, with a warning. The model loads on first use. Its voice-cloning weights on Hugging Face (`kyutai/pocket-tts`) are gated: accept the licence on that page and log in with the Hugging Face CLI before first use. Without access the backend reports an error and the chain falls back to edge-tts or pyttsx3. Voice clips are never committed to this repository.
+- **Moonshine STT** (`pip install -e ".[moonshine]"`): set `VOICE_AGENT_STT_BACKEND=moonshine`. Place the Moonshine Tiny English int8 model files (`preprocess.onnx`, `encode.int8.onnx`, `uncached_decode.int8.onnx`, `cached_decode.int8.onnx`, `tokens.txt`) in `models/stt/moonshine-tiny-en-int8`, or point `VOICE_AGENT_MOONSHINE_MODEL_DIR` at them. A local worker process runs the model on the CPU. After a failure the worker is stopped, and a new one starts on a later utterance once a 30-second cooldown has passed.
 
 ## Limitations and roadmap
 
-- **Not offline by default.** See the network note in the quickstart.
-- **Answers need a local model.** Without a reachable Ollama model the app handles a few local commands, reads the closest passage of the book aloud for a question, and says so in the HUD. The Modelfile has not been run against a real Ollama install yet, so check the model's reply before relying on it.
-- **The ring buffer, voice activity detector, state machine and host microphone bridge are not wired into the web server.** The server detects speech with a simple energy threshold, and the `host` microphone option is stored as a setting but only browser audio is used. Wiring these in is the main open engineering item.
-- **Nothing measures the barge-in latency.** The server sends `null` for `latency_ms` and `flushed_samples`, and the UI shows "not measured". The Speak button still shows a placeholder figure the page makes up until the server's answer replaces it. The tests assert the ring buffer drain stays under 1 ms, which covers the buffer only, not microphone to silence.
+- **Not offline by default.** The default primary voice is Edge TTS. See "What needs internet".
+- **Answers need a local model.** Without a reachable model the app handles a few local commands, reads the closest passage of the book aloud for a question, and says so in the HUD. `models/Modelfile` is marked as not checked against an Ollama install on this project's machine, so check the model's reply before relying on it.
+- **The ring buffer, voice activity detector, `AgentStateMachine` and host microphone bridge are not used by the web server.** The server detects speech with an energy threshold in `SpeechTurnAccumulator`, and its turns run on `SessionState`. The `host` microphone option is stored as a setting, but only browser audio reaches the server. Wiring the detector and the bridge in is the open engineering item.
+- **The app's barge-in latency is not measured.** `test_end_to_end_barge_in_latency_benchmark` in `tests/test_benchmarks.py` times `HybridMicrophoneBridge`, `VoiceActivityDetector` and `AudioRingBuffer`, which the web server does not run: from feeding a speech frame to draining a prefilled ring buffer, median under 50 ms over 100 runs. `test_e2e_barge_in_interruption_pipeline` asserts `latency_ms` under 50 ms, but its fixture passes the bridge's measured value into the connection manager. The server's own path is the client's `barge_in_trigger` message, which calls `trigger_barge_in()` with no arguments, so the server sends `null` for `latency_ms` and `flushed_samples` and the UI shows "not measured". Nothing times that path, from the client's speech detection to the flush. `test_rapid_barge_in_websocket_flooding` prints the elapsed time of 100 round trips and asserts no bound on it.
+- **The ring-buffer drain benchmark** (`test_atomic_ring_buffer_drain_latency_benchmark` in `tests/test_benchmarks.py`) asserts a median drain under 1 ms over 1,000 runs. It covers the buffer only.
 - **The word cursor is timed, not aligned.** Highlighting steps at an estimated words-per-second rate and holds on the last word until the browser reports the clip played, rather than following audio timestamps. The resume point after an interruption is that estimate, minus four words.
 - **No authentication.** The server is meant for loopback use and rejects non-loopback Host headers. Do not expose it on a network.
 - **One session.** One narration engine and connection manager serve all connected clients, but only one tab plays audio and records (see "One listening tab").
 - **Sample content is themed on a Cyberpunk fan story.** The bundled story, character personas and voice names are fan material and are not affiliated with any rights holder. Voice reference clips are no longer tracked in this repository.
-Candidate next steps: wire the audio building blocks and the STT backend setting into the server, and measure the barge-in latency so the UI can show a value.
+Candidate next steps: wire the voice activity detector and the host microphone bridge into the server, and measure barge-in latency from the microphone so the UI can show a value.
 
 ## License
 
