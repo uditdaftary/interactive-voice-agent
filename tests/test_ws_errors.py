@@ -62,6 +62,7 @@ def test_ws_cadence_out_of_range_ignored_with_error_reply(client: TestClient, ma
         ({"type": "query_interruption", "query": "q" * 2001}, "query"),
         ({"type": "update_config", "base_url": "ftp://example.com"}, "base_url"),
         ({"type": "update_config", "provider": "Not Valid"}, "provider"),
+        ({"type": "update_config", "builtin_model": "not-a-listed-model"}, "builtin_model"),
         ({"type": "no_such_message"}, "unknown message type"),
         ({}, "unknown message type"),
     ],

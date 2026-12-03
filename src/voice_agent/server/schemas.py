@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from voice_agent.builtin.manifest import load_manifest
 from voice_agent.orchestrator.state_machine import SessionStateName
 from voice_agent.settings import PROVIDER_NAME_PATTERN
 
@@ -49,6 +50,13 @@ def _check_base_url(value: str) -> str:
     return value
 
 
+def _check_builtin_model(value: str) -> str:
+    models = load_manifest().models
+    if value not in models:
+        raise ValueError(f"must be one of: {', '.join(sorted(models))}")
+    return value
+
+
 VoiceId = Annotated[str, StringConstraints(pattern=VOICE_ID_PATTERN)]
 Cadence = Annotated[float, Field(ge=0.1, le=3.0, description="Playback speed cadence multiplier (e.g. 0.8, 1.0, 1.2)")]
 QueryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_QUERY_CHARS)]
@@ -56,6 +64,8 @@ BaseUrl = Annotated[str, AfterValidator(_check_base_url)]
 ApiKey = Annotated[str, StringConstraints(max_length=512)]
 ProviderName = Annotated[str, StringConstraints(pattern=PROVIDER_NAME_PATTERN)]
 ModelName = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+# A model the built-in server can run: only ids in the pinned manifest.
+BuiltinModelId = Annotated[str, AfterValidator(_check_builtin_model)]
 
 
 class BaseProtocolMessage(BaseModel):
@@ -139,6 +149,7 @@ class UpdateLLMConfigMessage(BaseProtocolMessage):
     api_key: Optional[ApiKey] = Field(default=None, description="API Key for remote LLM provider")
     model: Optional[ModelName] = Field(default=None, description="Model identifier (e.g. 'llama3.2', 'gpt-4o-mini')")
     web_search_enabled: Optional[bool] = Field(default=None, description="Enable live internet web search grounding")
+    builtin_model: Optional[BuiltinModelId] = Field(default=None, description="Model the built-in provider runs (a manifest id)")
 
 
 class PlaybackDoneMessage(BaseProtocolMessage):
@@ -171,6 +182,7 @@ class ConfigUpdateRequest(BaseModel):
     provider: Optional[ProviderName] = None
     model: Optional[ModelName] = None
     web_search_enabled: Optional[bool] = None
+    builtin_model: Optional[BuiltinModelId] = None
     active_voice: Optional[VoiceId] = None
     cadence: Optional[Cadence] = None
     mic_source: Optional[MicSource] = None
@@ -265,7 +277,10 @@ class StateSyncMessage(BaseProtocolMessage):
     )
     llm_status: str = Field(
         default="ok",
-        description="How the last model request ended: ok, offline, auth, error, interrupted; none when no model is configured",
+        description=(
+            "How the last model request ended: ok, offline, auth, error, interrupted; none when no model is configured. "
+            "With the built-in model, loading while its server starts and missing when its files are not downloaded"
+        ),
     )
     llm_provider: str = Field(default="", description="Provider name of the language model endpoint; none is the no-model mode")
     tts_status: str = Field(
@@ -556,7 +571,7 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
             return UpdateLLMConfigMessage.model_validate(
                 {
                     key: payload.get(key)
-                    for key in ("provider", "base_url", "api_key", "model", "web_search_enabled")
+                    for key in ("provider", "base_url", "api_key", "model", "web_search_enabled", "builtin_model")
                 }
             )
 

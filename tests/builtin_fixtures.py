@@ -1,12 +1,14 @@
 """Shared pieces for the built-in model tests: a repository root with a complete (fake) server folder and weights,
 the command that runs `fake_llama_server.py`, and a process-liveness check that does not depend on the Popen object."""
 
+import asyncio
 import hashlib
 import io
 import os
 import sys
+import time
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from voice_agent.builtin.fetch import unpack
@@ -93,3 +95,85 @@ def pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+async def until(condition: Callable[[], bool], seconds: float = 15.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out waiting for a condition"
+        await asyncio.sleep(0.02)
+
+
+class StubServer:
+    """Stands in for `BuiltinServer` where a test is about the app around it and no process is needed.
+
+    `start()` reports `outcome` (`ok`, `missing` or `error`) once `gate` is set (at once when there is no gate), and
+    a cancel or `stop()` while it runs leaves it not `running`.
+    """
+
+    def __init__(self, model_id: str, *, outcome: str = "ok", gate: asyncio.Event | None = None, tally: "StubTally") -> None:
+        self.model_id = model_id
+        self.status = "loading"
+        self.detail = ""
+        self.base_url: str | None = None
+        self.api_key: str | None = None
+        self.on_change: Callable[["StubServer"], None] | None = None
+        self.running = False
+        self.stops = 0
+        self._outcome = outcome
+        self._gate = gate
+        self._tally = tally
+
+    def _set(self, status: str, detail: str = "") -> None:
+        changed = (status, detail) != (self.status, self.detail)
+        self.status, self.detail = status, detail
+        if status != "ok":
+            self.base_url = self.api_key = None
+        if changed and self.on_change is not None:
+            self.on_change(self)
+
+    async def start(self) -> None:
+        self._tally.begin(self)
+        try:
+            if self._gate is not None:
+                await self._gate.wait()
+        except asyncio.CancelledError:
+            self._tally.end(self)
+            raise
+        if self._outcome == "ok":
+            self.base_url = f"http://127.0.0.1:9/{self.model_id}"
+            self.api_key = "stub-key"
+            self._set("ok")
+        else:
+            self._tally.end(self)
+            self._set(self._outcome, "stub detail")
+
+    async def stop(self) -> None:
+        self.stops += 1
+        self._tally.end(self)
+        self._set("stopped")
+
+
+class StubTally:
+    """Every `StubServer` a factory made, and how many ran at the same time at most."""
+
+    def __init__(self, **options: object) -> None:
+        self.options = options
+        self.servers: list[StubServer] = []
+        self.most_running = 0
+
+    def __call__(self, model_id: str) -> StubServer:
+        server = StubServer(model_id, tally=self, **self.options)  # type: ignore[arg-type]
+        self.servers.append(server)
+        return server
+
+    def begin(self, server: StubServer) -> None:
+        server.running = True
+        self.most_running = max(self.most_running, sum(s.running for s in self.servers))
+
+    def end(self, server: StubServer) -> None:
+        server.running = False
+
+    @property
+    def running(self) -> list[StubServer]:
+        return [server for server in self.servers if server.running]

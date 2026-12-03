@@ -22,6 +22,7 @@ from builtin_fixtures import (
     make_manifest,
     make_ready_root,
     pid_alive,
+    until,
 )
 
 from voice_agent.builtin import server as server_module
@@ -56,13 +57,6 @@ def make_server(root: Path, manifest: Manifest, model_id: str = "tiny", **overri
     }
     options.update(overrides)
     return BuiltinServer(model_id, **options)
-
-
-async def until(condition: Callable[[], bool], seconds: float = 15.0) -> None:
-    deadline = time.monotonic() + seconds
-    while not condition():
-        assert time.monotonic() < deadline, "timed out waiting for a condition"
-        await asyncio.sleep(0.02)
 
 
 def port_accepts(port: int) -> bool:

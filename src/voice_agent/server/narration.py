@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
+from voice_agent.builtin.server import BuiltinServer
 from voice_agent.document.bm25 import BM25Index
 from voice_agent.cursor.tracker import CursorPosition, CursorTracker
 from voice_agent.document.parser import DocumentContent
@@ -130,6 +131,7 @@ class NarrationEngine:
         settings: Optional[Settings] = None,
         tts: Optional[Synthesizer] = None,
         search: Optional[SearchFn] = None,
+        builtin_factory: Optional[Callable[[str], BuiltinServer]] = None,
     ):
         self.manager = connection_manager
         self.settings = settings if settings is not None else load_settings()
@@ -148,6 +150,16 @@ class NarrationEngine:
             )
         self._llm_status = "ok"  # how the last request that ran to its end finished; ok before any request
         self._stt_status = "ok"
+        # The built-in model (provider `builtin`): the supervised llama-server, the model chosen, and the endpoint to go
+        # back to when the provider is switched away from it. The task that starts or stops it is called "builtin".
+        self._builtin_factory = builtin_factory if builtin_factory is not None else self._new_builtin_server
+        self._builtin: Optional[BuiltinServer] = None
+        self._builtin_model = self.settings.builtin_model
+        self._external_endpoint: dict[str, Any] = {
+            "base_url": self.settings.llm_base_url,
+            "model": self.settings.llm_model,
+            "api_key": self.settings.llm_api_key,
+        }
         self.sentences: List[str] = list(initial_sentences or DEFAULT_STORY_SENTENCES)
         self._bm25_index: BM25Index = BM25Index.from_sentences(self.sentences)
         self.document_title: str = "Night City: Santo Domingo Run"
@@ -168,10 +180,21 @@ class NarrationEngine:
 
     def statuses(self) -> Statuses:
         """The model, speech and recognizer statuses as the HUD is told them. `none` is the no-model mode, whatever the
-        last request said."""
+        last request said. With the built-in model, the server's own status (loading, missing, error) shows until it is
+        `ok`, and after that the last request's."""
         provider = self.llm.provider
+        if provider == "none":
+            llm_status = "none"
+        elif provider == "builtin":
+            server = self._builtin
+            if server is None or server.status == "stopped":
+                llm_status = "loading"
+            else:
+                llm_status = self._llm_status if server.status == "ok" else server.status
+        else:
+            llm_status = self._llm_status
         return Statuses(
-            llm_status="none" if provider == "none" else self._llm_status,
+            llm_status=llm_status,
             llm_provider=provider,
             tts_status=self.tts.status,
             stt_status=self._stt_status,
@@ -187,13 +210,117 @@ class NarrationEngine:
         config = self.llm.get_config()
         return (config.get("provider"), config.get("base_url"), config.get("model"), getattr(self.llm, "api_key", None))
 
+    def llm_config(self) -> dict[str, Any]:
+        """The model configuration as `/api/config` reports it, with the built-in model that is selected."""
+        config = self.llm.get_config()
+        config["builtin_model"] = self._builtin_model
+        if config.get("provider") == "builtin":
+            config["has_api_key"] = False  # the built-in server's random key is not one the user entered
+        return config
+
     def configure_llm(self, **fields: Any) -> None:
         """Change the model configuration. When the endpoint, provider, model or key changed, how the old one behaved
-        says nothing about the new one, so the status starts over; a change to anything else (web search) keeps it."""
+        says nothing about the new one, so the status starts over; a change to anything else (web search) keeps it.
+
+        Switching to the built-in provider starts its server, switching away stops it, and choosing another built-in
+        model restarts it. All of that happens in the background: this returns at once. Applying the same change again
+        (the HUD sends it over REST and over the WebSocket) does nothing the second time."""
+        builtin_model = fields.pop("builtin_model", None)
         before = self._llm_endpoint()
+        was_builtin = self.llm.provider == "builtin"
+        provider = fields.get("provider")
+        is_builtin = was_builtin if provider is None else str(provider).lower().strip() == "builtin"
+        if is_builtin:
+            for name in ("base_url", "api_key", "model"):
+                fields.pop(name, None)  # the built-in server's address, key and model are the app's, not the caller's
+        if is_builtin and not was_builtin:
+            config = self.llm.get_config()
+            remembered = {
+                "base_url": config.get("base_url"),
+                "model": config.get("model"),
+                "api_key": getattr(self.llm, "api_key", None),
+            }
+            self._external_endpoint = {key: value for key, value in remembered.items() if value is not None}
+        elif was_builtin and not is_builtin:
+            self.llm.update_config(**self._external_endpoint)  # the new fields apply on top of the old endpoint
         self.llm.update_config(**fields)
+
+        chosen = builtin_model if builtin_model else self._builtin_model
+        if is_builtin and (not was_builtin or chosen != self._builtin_model):
+            self._builtin_model = chosen
+            self._schedule_builtin(chosen)
+        elif was_builtin and not is_builtin:
+            self._schedule_builtin(None)
+        if builtin_model:
+            self._builtin_model = builtin_model
         if self._llm_endpoint() != before:
             self._llm_status = "ok"
+
+    # --- the built-in model ----------------------------------------------------------------------------------------
+
+    def _new_builtin_server(self, model_id: str) -> BuiltinServer:
+        return BuiltinServer(
+            model_id,
+            backend=self.settings.builtin_backend,
+            start_timeout_s=self.settings.builtin_start_timeout_s,
+        )
+
+    def start_builtin_if_selected(self) -> None:
+        """When the app starts with the built-in provider, start its server. Returns at once: the server loads in a
+        background task, and until it is `ok` questions are answered from the book."""
+        if self.llm.provider == "builtin" and self._builtin is None and self.manager.tasks.get("builtin") is None:
+            self._schedule_builtin(self._builtin_model)
+
+    def _schedule_builtin(self, model_id: Optional[str]) -> None:
+        """Queue the change: stop what runs, then start `model_id` (nothing when None). Each change waits for the one
+        before it, so two quick changes never leave two servers."""
+        previous = self.manager.tasks.get("builtin")
+        self.manager.tasks.spawn(self._apply_builtin(previous, model_id), "builtin")
+
+    async def _apply_builtin(self, previous: Optional["asyncio.Task[Any]"], model_id: Optional[str]) -> None:
+        if previous is not None and not previous.done():
+            previous.cancel()  # a start that is still loading: its handler kills the child
+            await asyncio.wait({previous})  # `wait`, not `wait_for`: this task may be cancelled meanwhile
+        old, self._builtin = self._builtin, None
+        if old is not None:
+            await old.stop()
+        if model_id is None:
+            self.manager.refresh_statuses()
+            return
+        server = self._builtin_factory(model_id)
+        server.on_change = self._on_builtin_change
+        self._builtin = server
+        self.manager.refresh_statuses()
+        await server.start()
+
+    def _on_builtin_change(self, server: BuiltinServer) -> None:
+        """The server's status changed. Once it is `ok` the client is pointed at it; the HUD is told, once, if anything
+        it shows changed."""
+        if server is not self._builtin:
+            return  # an old server reporting on its way out
+        if server.status == "ok" and server.base_url and server.api_key:
+            self.llm.update_config(base_url=server.base_url, api_key=server.api_key, model=server.model_id)
+            self._llm_status = "ok"  # a new endpoint: what the old one did says nothing about it
+        self.manager.refresh_statuses()
+
+    async def stop_builtin(self) -> None:
+        """Stop the built-in server and wait until its process is gone. For the app's shutdown."""
+        task = self.manager.tasks.get("builtin")
+        if task is not None:
+            task.cancel()
+            await asyncio.wait({task})
+        server, self._builtin = self._builtin, None
+        if server is not None:
+            await server.stop()
+
+    def _model_available(self) -> bool:
+        """Whether a question can be put to a model now. The built-in model is not until its server answers."""
+        provider = self.llm.provider
+        if provider == "none":
+            return False
+        if provider == "builtin":
+            return self._builtin is not None and self._builtin.status == "ok"
+        return True
 
     def _on_owner_change(self) -> None:
         """The audio goes to a different tab now. What the old one was playing is stopped either way."""
@@ -723,7 +850,7 @@ class NarrationEngine:
         passages = [text for text, _ in scored]
         authoritative = bool(scored) and scored[0][1] >= AUTHORITATIVE_SCORE
 
-        has_model = self.llm.provider != "none"
+        has_model = self._model_available()
         web_results = ""
         if has_model and self.llm.web_search_enabled and not authoritative:
             await self._announce(query, f"Searching web and document for: {query[:50]}...", "")
