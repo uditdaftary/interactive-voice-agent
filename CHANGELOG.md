@@ -29,6 +29,7 @@ The remediation design was written after a full review of the docs, the code and
 - Broad `except` clauses in the audio, LLM, server, STT and VAD modules either catch a narrower tuple or keep the broad catch with a stated reason. Every fallback logs. Web search and fallback queries are logged by length only (#135).
 - HUD follow-ups from the review of #114: a document of an earlier-seen length loaded in another tab is fetched again, the stored-key form says when the key will be removed, the question panel no longer shows "Listening" before the server sends that state, the panel hides a label for a state it has no entry for, a document reply keeps the cursor position the server reported, and an empty-query envelope clears the question before it (#134).
 - HUD follow-ups from the review of #134: a resume cue marks exactly `pre_roll_words` words, a kept cursor past the end of a document goes back to the last sentence's first word, the key-replacement wording is fixed, the cursor update that asks for a re-fetch is applied after the fetch starts, and the searching envelope clears the previous answer (#137).
+- `python -m voice_agent.builtin fetch` downloads a pinned llama.cpp server and GGUF model from a committed manifest, resuming partial downloads, checking every file's size and SHA-256 before use, rejecting unsafe zip entries, and reusing files already on disk. Credits are in `THIRD_PARTY_NOTICES.md`.
 
 ---
 

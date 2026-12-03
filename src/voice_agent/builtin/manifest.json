@@ -1,0 +1,59 @@
+{
+  "llama_cpp": {
+    "build": "b12760",
+    "backends": {
+      "cuda": [
+        {
+          "name": "llama-b12760-bin-win-cuda-13.5-x64.zip",
+          "urls": ["https://github.com/ggml-org/llama.cpp/releases/download/b12760/llama-b12760-bin-win-cuda-13.5-x64.zip"],
+          "size": 226934508,
+          "sha256": "e3725ab75870e542859bb7f9b05dc0228edba7e9a3e746a068ea9cb35b26a611"
+        },
+        {
+          "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+          "urls": ["https://github.com/ggml-org/llama.cpp/releases/download/b12760/cudart-llama-bin-win-cuda-13.5-x64.zip"],
+          "size": 426314199,
+          "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+        }
+      ],
+      "cpu": [
+        {
+          "name": "llama-b12760-bin-win-cpu-x64.zip",
+          "urls": ["https://github.com/ggml-org/llama.cpp/releases/download/b12760/llama-b12760-bin-win-cpu-x64.zip"],
+          "size": 25273382,
+          "sha256": "c82a83190be4f0506778d458db685b6ba5d1b06372b7f7083e6e76605c84cb97"
+        }
+      ]
+    }
+  },
+  "models": {
+    "qwen3.5-4b": {
+      "file": {
+        "name": "Qwen3.5-4B-Q4_K_M.gguf",
+        "urls": ["https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"],
+        "size": 2740937888,
+        "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+      },
+      "license": "Apache-2.0",
+      "credit": "Qwen3.5-4B by Alibaba Qwen, GGUF by Unsloth",
+      "server_args": {
+        "gpu": ["-ngl", "99", "-c", "8192", "--reasoning", "off"],
+        "cpu": ["-c", "8192", "--reasoning", "off"]
+      }
+    },
+    "gpt-oss-20b": {
+      "file": {
+        "name": "gpt-oss-20b-MXFP4.gguf",
+        "urls": ["https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/41e8a94d15d62070b36cf4553a0250717ecf46b8/gpt-oss-20b-MXFP4.gguf"],
+        "size": 12109566624,
+        "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+      },
+      "license": "Apache-2.0",
+      "credit": "gpt-oss-20b by OpenAI, GGUF by ggml-org",
+      "server_args": {
+        "gpu": ["-ngl", "99", "--n-cpu-moe", "24", "-c", "8192", "--reasoning-effort", "low"],
+        "cpu": ["-c", "8192", "--reasoning-effort", "low"]
+      }
+    }
+  }
+}
