@@ -752,3 +752,33 @@ async def test_a_short_word_is_still_a_turn(rig: Rig) -> None:
     await rig.send(pcm(0.0, 50))
 
     assert len(rig.utterances) == 1
+
+
+async def test_a_host_status_warning_does_not_hide_a_processing_failure_that_follows(caplog: pytest.LogCaptureFixture) -> None:
+    """On the host microphone an input overflow is logged once a minute. A turn that then fails inside the consumer must
+    still be logged: the two lines have their own allowance."""
+    driver = FakeDriver()
+    manager = ConnectionManager(session=SessionState(listen_deadline_s=30.0, followup_window_s=30.0))
+
+    def broken(utterance: bytes) -> None:
+        raise RuntimeError("handler exploded")
+
+    hub = AudioHub(manager, settings=Settings(), on_utterance=broken, host_stream_factory=driver)
+    manager.attach_hub(hub)
+    hub.start()
+    rig = Rig(hub, manager, [])
+    await hub.set_source("host")
+    manager.session.enter_listening("test")
+    stream = driver.streams[0]
+
+    with caplog.at_level(logging.WARNING, logger="voice_agent.audio.hub"):
+        stream.callback(block(0.0), 480, None, "input overflow")  # the driver reports a status
+        await asyncio.sleep(0)
+        for index in range(10):
+            await deliver(rig, stream, block(SPEECH, index))
+        for index in range(10, 60):
+            await deliver(rig, stream, block(0.0, index))  # the turn ends, and the handler fails
+
+    assert any("input overflow" in record.getMessage() for record in caplog.records)
+    assert any(record.exc_info and record.exc_info[0] is RuntimeError for record in caplog.records)
+    await finish(rig)

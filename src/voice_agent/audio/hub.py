@@ -187,8 +187,10 @@ class AudioHub:
         self._last_vad_event = float("-inf")
         self.dropped = 0  # chunks the bound pushed out, in total
 
+        # One throttle for each line: a line that repeats must not use up the allowance of one that is unrelated.
         self._drop_log = _Throttle(REPEAT_LOG_INTERVAL_S)
         self._failure_log = _Throttle(REPEAT_LOG_INTERVAL_S)
+        self._host_status_log = _Throttle(REPEAT_LOG_INTERVAL_S)
 
     # ------------------------------------------------------------------------------------------------------------
     # Putting audio in. Event loop only: the host callback arrives through `call_soon_threadsafe`.
@@ -218,7 +220,7 @@ class AudioHub:
         """A block from the host stream numbered `serial`, arriving on the loop by `call_soon_threadsafe`."""
         if serial != self._host_serial or self._accepting != "host":
             return  # from a stream that has been closed, or from before the switch finished
-        if status and self._failure_log.ready(self._clock()):
+        if status and self._host_status_log.ready(self._clock()):
             logger.warning("The host microphone reported %s; logged once a minute.", status)
         self._put(_Chunk(self._epoch, block, VAD_SAMPLE_RATE))
 
