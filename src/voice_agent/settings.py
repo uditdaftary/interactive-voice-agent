@@ -11,6 +11,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal, cast
 
 from voice_agent.builtin.manifest import DEFAULT_MODEL, load_manifest
 from voice_agent.stt.backends import STT_BACKEND_NAMES
@@ -19,7 +20,8 @@ from voice_agent.tts.backends import TTS_BACKEND_NAMES
 # The shape of a provider name, for `/api/config`, the WebSocket and `VOICE_AGENT_LLM_PROVIDER` alike. `builtin` (the
 # supervised llama.cpp server) and `none` (no model) are provider names like any other.
 PROVIDER_NAME_PATTERN = r"^[a-z0-9_-]{1,32}$"
-BUILTIN_BACKENDS = ("auto", "cuda", "cpu")
+BuiltinBackend = Literal["auto", "cuda", "cpu"]
+BUILTIN_BACKENDS: tuple[BuiltinBackend, ...] = ("auto", "cuda", "cpu")
 
 _FALSE_SPELLINGS = frozenset({"0", "false", "no"})
 _TRUE_SPELLINGS = frozenset({"1", "true", "yes", "on"})
@@ -81,7 +83,7 @@ class Settings:
     # The built-in model (provider `builtin`): which pinned model to run, on which llama.cpp build, and how many seconds
     # the app waits for the server to load it and answer a first request before it reports an error.
     builtin_model: str = DEFAULT_MODEL
-    builtin_backend: str = "auto"
+    builtin_backend: BuiltinBackend = "auto"
     builtin_start_timeout_s: float = 180.0
 
 
@@ -155,8 +157,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             defaults.builtin_model,
             tuple(sorted(load_manifest().models)),
         ),
-        builtin_backend=_one_of(
-            "VOICE_AGENT_BUILTIN_BACKEND", source.get("VOICE_AGENT_BUILTIN_BACKEND"), defaults.builtin_backend, BUILTIN_BACKENDS
+        builtin_backend=cast(
+            BuiltinBackend,  # _one_of only returns a name from BUILTIN_BACKENDS
+            _one_of("VOICE_AGENT_BUILTIN_BACKEND", source.get("VOICE_AGENT_BUILTIN_BACKEND"), defaults.builtin_backend, BUILTIN_BACKENDS),
         ),
         builtin_start_timeout_s=_positive_seconds(
             source.get("VOICE_AGENT_BUILTIN_START_TIMEOUT_S"),

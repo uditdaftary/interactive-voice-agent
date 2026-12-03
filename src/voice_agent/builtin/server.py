@@ -110,7 +110,7 @@ class BuiltinServer:
         self._manifest = manifest
         self._launcher = list(launcher) if launcher else None
         self._log_dir = log_dir
-        self._on_change = on_change
+        self.on_change = on_change
         self._backoff_s = tuple(backoff_s)
         self._restart_window_s = restart_window_s
         self._clock = clock
@@ -131,9 +131,9 @@ class BuiltinServer:
         self.status, self.detail = status, detail
         if status != "ok":
             self.base_url = self.api_key = None
-        if changed and self._on_change is not None:
+        if changed and self.on_change is not None:
             try:
-                self._on_change(self)
+                self.on_change(self)
             except Exception:  # noqa: BLE001  # a broken listener must not stop the supervisor; logged with its traceback
                 logger.exception("built-in server: the status listener failed")
 

@@ -250,7 +250,7 @@ async def test_a_fourth_crash_within_the_window_stays_error() -> None:
     launches: list[str] = []
     seen: list[str] = []
     server = policy_server(lambda: 0.0, launches)
-    server._on_change = lambda s: seen.append(s.status)
+    server.on_change = lambda s: seen.append(s.status)
 
     await server._supervise(CrashingProcess())  # type: ignore[arg-type]
 
