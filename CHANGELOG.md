@@ -1,7 +1,7 @@
 # Changelog: Interactive Voice Agent
 
 All notable changes to this project will be documented in this file.
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The `[Unreleased]` section is grouped by remediation phase. Released versions keep the headings they were written with.
 
 ---
 
@@ -12,7 +12,7 @@ The remediation design was written after a full review of the docs, the code and
 ### Safety and isolation (P0, P1)
 - Declared the real dependencies, added ruff and mypy configuration, and a CI lint and typecheck job (H8, M22, L1).
 - A default test suite that needs no network, with injection seams, lazy STT loading and opt-in `network` and `slow` markers (M2, M19, M20, M21, L15). The slowest tests run on shorter inputs and waits, with no assertion or test removed (#82).
-- Same-origin and host checks, validated request bodies, bounded spine-ordered parsing, robust broadcast, and WebSocket error replies (H3, H4, H5, M5, M8, M9, M10, M14, N5, N7, L2, L3).
+- Same-origin and host checks, validated request bodies, bounded spine-ordered parsing, broadcast, and WebSocket error replies (H3, H4, H5, M5, M8, M9, M10, M14, N5, N7, L2, L3).
 
 ### Turns, replies and playback (P2)
 - One `SessionState` with legal transitions, `resume_to` and a LISTENING deadline. Tracked tasks are cancelled at shutdown, narration pauses on a narration error and on the last disconnect, and the initial state is PAUSED (M4, M6, M11 in part, L5, L6 in part).
@@ -26,7 +26,7 @@ The remediation design was written after a full review of the docs, the code and
 - Optional Pocket TTS and Moonshine STT backends behind the `pocket` and `moonshine` extras. The vendored game-mod TTS workers were deleted (H9).
 - The server speaks through the TTS chain and the STT backend that the settings choose. `state_sync` reports `llm_status`, `llm_provider`, `tts_status`, `stt_status` and `web_speech_preview`. Prompts are built with `build_messages`. Pause, resume, repeat and greetings are handled before retrieval. With no model, the closest passage of the book is read aloud. Offline lines and broken streams stay out of the history, and a resume during a question takes effect. The browser's Web Speech preview is used only when `VOICE_AGENT_WEB_SPEECH_PREVIEW` is on. The story-specific search rewriting was removed (N1, M1, N8; #90, #100, #101).
 - The HUD shows only what the server reports. It has no offline simulation, one server URL, reconnect backoff from 1 s to 30 s, status chips for the model, voice, speech recognition and listening tab, a dismissable error line, and the Web Speech preview only when the server allows it. Server data is never written as markup, and the config form has a no-model provider. The reader loads the server's document (N8 HUD side, N15, L16, L17; #111, part of #100).
-- Broad `except` clauses in the audio, LLM, server, STT and VAD modules either catch a narrower tuple or keep the broad catch with a stated reason. Every fallback logs, and no log line carries user text (#135).
+- Broad `except` clauses in the audio, LLM, server, STT and VAD modules either catch a narrower tuple or keep the broad catch with a stated reason. Every fallback logs. Web search and fallback queries are logged by length only (#135).
 - HUD follow-ups from the review of #114: a document of an earlier-seen length loaded in another tab is fetched again, the stored-key form says when the key will be removed, the question panel no longer shows "Listening" before the server sends that state, the panel hides a label for a state it has no entry for, a document reply keeps the cursor position the server reported, and an empty-query envelope clears the question before it (#134).
 - HUD follow-ups from the review of #134: a resume cue marks exactly `pre_roll_words` words, a kept cursor past the end of a document goes back to the last sentence's first word, the key-replacement wording is fixed, the cursor update that asks for a re-fetch is applied after the fetch starts, and the searching envelope clears the previous answer (#137).
 
