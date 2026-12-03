@@ -85,7 +85,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 1. **ADR-01: CPU-Only Execution for STT and TTS on 4GB GPUs**
    - *Decision*: STT (Moonshine Tiny / SenseVoice via `sherpa-onnx`) and TTS (PocketTTS via `pocket_voice_worker.py`) run strictly on CPU.
    - *Rationale*: Offloading either model to CUDA alongside the 2.7GB Qwen 4B model blows past 4096 MiB VRAM and crashes with CUDA OOM.
-   - *Superseded*: TTS runs through the chain in `src/voice_agent/tts/backends.py` (`edge`, then `pyttsx3`; `pocket` is optional as primary and runs on the CPU in process). The `pocket_voice_worker.py` process above no longer exists. STT is faster-whisper on the CPU by default, with the optional Moonshine worker (`local_stt_worker.py`, `sherpa-onnx`). The server does not select the SenseVoice kind that the worker also supports.
+   - *Superseded*: TTS runs through the chain in `src/voice_agent/tts/backends.py` (`edge`, then `pyttsx3`; `pocket` is optional as primary and runs on the CPU in process). The `pocket_voice_worker.py` process above no longer exists. STT is faster-whisper on the CPU by default, with the optional Moonshine worker (`local_stt_worker.py`, `sherpa-onnx`).
 2. **ADR-02: Generation Fencing for In-Flight TTS Chunks**
    - *Decision*: `AudioRingBuffer` tags writes with a monotonic generation token incremented on `drain()`.
    - *Rationale*: Completely prevents stale in-flight synthesized audio chunks from a cancelled conversational turn from re-entering the playback buffer post-interruption ("zombie speech").

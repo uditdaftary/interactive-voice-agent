@@ -351,7 +351,7 @@ class MoonshineBackend:
         return self._start()
 
     def _start(self) -> _WorkerProcess | None:
-        command = [self._python, "-I", str(self._worker_path), "--model", self.model_dir, "--kind", "moonshine"]
+        command = [self._python, "-I", str(self._worker_path), "--model", self.model_dir]
         try:
             worker = _WorkerProcess(command)
         except OSError as error:
