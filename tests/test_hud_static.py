@@ -91,6 +91,7 @@ def test_hands_free_is_the_servers_setting_and_the_page_streams_while_the_browse
     assert "if (msg.hands_free !== undefined) {" in HUD_SOURCE  # every tab shows what the server says
     toggle = HUD_SOURCE[HUD_SOURCE.index("function toggleHandsFree()") : HUD_SOURCE.index("function toggleHandsFree()") + 900]
     assert "handsFreeEnabled = " not in toggle  # the toggle changes when the state_sync arrives, not when it is clicked
+    assert "set_mic_source" not in toggle  # a setting does not take the microphone from the tab that holds it
 
 
 def test_speak_sends_voice_start_and_the_page_shows_a_host_microphone_that_would_not_open() -> None:

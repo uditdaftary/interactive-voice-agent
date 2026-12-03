@@ -839,12 +839,9 @@
 
   function toggleHandsFree() {
     if (!requireConnection()) return;
-    // Only the tab that holds the microphone may change the setting, so a tab that does not asks for it first, as Speak
-    // does. The server handles the two messages in the order they are sent, and answers with a state_sync that every
-    // tab shows; the toggle changes only when that arrives.
-    if (!wsClient.isMicOwner) {
-      wsClient.send({ type: 'set_mic_source', source: 'browser' });
-    }
+    // Only the tab that holds the microphone may change the setting, and a setting is not a reason to take the
+    // microphone: a tab that does not hold it sends the message anyway and the server drops it. The toggle changes only
+    // when the state_sync that every tab shows arrives.
     wsClient.send({ type: 'set_hands_free', enabled: !handsFreeEnabled });
   }
 
