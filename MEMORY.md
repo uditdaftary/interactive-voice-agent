@@ -40,7 +40,7 @@ This file records decisions as they were made. Where the code on main has since 
 
 | Metric | Budget | Measured Implementation | Strategy |
 | :--- | :--- | :--- | :--- |
-| **Barge-In Truncation Latency** | $< 50\text{ ms}$ | not measured | Instant ring buffer pointer drain with 2ms half-cosine micro-fadeout. |
+| **Barge-In Truncation Latency** | $< 50\text{ ms}$ | Benchmarks: `test_end_to_end_barge_in_latency_benchmark` times `HybridMicrophoneBridge`, `VoiceActivityDetector` and `AudioRingBuffer` (not run by the web server), median under 50 ms over 100 runs; `test_atomic_ring_buffer_drain_latency_benchmark` times the buffer drain alone, median under 1 ms over 1,000 runs. The server's own barge-in path is not timed. | Ring buffer pointer drain with 2ms half-cosine micro-fadeout. |
 | **Acoustic Pop on Interruption** | $0\text{ clicks}$ | not measured | Half-cosine window attenuates wave to 0 in 48 samples @ 24kHz. |
 | **Turnaround Latency (User stop -> Voice)** | $< 800\text{ ms}$ | not measured | Component estimates only; no end-to-end measurement exists. |
 | **PortAudio Callback Stability** | $0\text{ exceptions}$ | not measured | Zero-allocation `read_into` with automatic silence padding on starvation. |
@@ -296,7 +296,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
    - Primary: High-fidelity `edge-tts` mapped to Cyberpunk resident personas (David Martinez: `en-US-GuyNeural`, Lucy Kushinada: `en-US-JennyNeural`, V Male: `en-US-ChristopherNeural`, V Female: `en-US-AriaNeural`, Johnny Silverhand: `en-US-EricNeural`).
    - Secondary: Local Windows SAPI5 (`pyttsx3`) offline synthesis.
    - Fallback: Deterministic synthetic audio frames + browser Web Speech API.
-   - *Superseded*: the synthetic audio fallback was removed, and the voice mapping is now `CHARACTER_AUDIO_PROFILES` in `src/voice_agent/tts/backends.py`, which matches section 5.5.
+   - *Superseded*: `voice_agent.tts.synthesizer` no longer exists. TTS is the chain in `src/voice_agent/tts/backends.py` (`edge`, then `pyttsx3`, with `pocket` optional as primary). The synthetic audio fallback was removed, and the voice mapping is now `CHARACTER_AUDIO_PROFILES` in the same file, which matches section 5.5.
 3. **Multi-Provider LLM & DuckDuckGo Web Grounding (`voice_agent.llm.client`)**:
    - Supports local Ollama (`http://localhost:11434`), OpenAI, Groq, and custom endpoints with token streaming and punctuation-boundary chunking.
    - Real-time internet web search grounding via `duckduckgo_search` (`ddgs`) triggered dynamically when the user interrupts narration with ad-hoc questions.
@@ -334,6 +334,7 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 1. **Local Neural STT Engine (`voice_agent.stt.recognizer.STTEngine`)**:
    - High-throughput local speech recognition using `faster-whisper` (`tiny.en`, INT8 quantized, CPU inference, $< 350$ms latency budget).
    - Dynamic fallbacks: secondary `SpeechRecognition` library, tertiary deterministic `MockSTTEngine` for headless CI environments.
+   - *Superseded*: `voice_agent.stt.recognizer` and `STTEngine` no longer exist, and neither do the `SpeechRecognition` and `MockSTTEngine` fallbacks. STT is the `SttBackend` protocol in `src/voice_agent/stt/backends.py`, with faster-whisper (`WhisperBackend`) or Moonshine (`MoonshineBackend`, optional) chosen by `VOICE_AGENT_STT_BACKEND`. `POST /api/transcribe` still exists.
    - Accepts raw PCM bytes, bytearrays, float32, or int16 numpy arrays at 16kHz; filters near-zero amplitude noise (< 0.01 peak).
    - Dedicated REST endpoint `POST /api/transcribe` accepting multipart audio uploads (`.wav` or raw `.pcm`) returning JSON transcript and duration telemetry.
 2. **Speech Turn Accumulator & Dynamic Pause Detection (`voice_agent.stt.accumulator.SpeechTurnAccumulator`)**:

@@ -103,7 +103,7 @@ Color is near-monochrome. Warm white ink (`#efede6`) carries structure and selec
 - **VA 020: Continuous Narrative Stream & Cursor Tracker**  
   Sentence boundary chunking, word-level pointer highlight, and automated audio resumption pre-roll protocol.
 - **VA 030: Barge-In Disruption Waveform**  
-  Voice activity detection with a circular ring buffer purge and contextual QA prompt assembly.
+  While the page is in its 300 ms BARGE_IN flash, started by the Speak control, the waveform is drawn from random amplitudes. It does not show microphone or server audio.
 - **VA 040: Resident Character Voice Roster**  
   Per-character voice profiles (an Edge neural voice with pitch and rate offsets, or a cloned voice with the optional Pocket backend), and speech rate cadences.
 
