@@ -176,6 +176,9 @@ class NarrationEngine:
         self.current_word_idx: int = 0
         self._conversation_history: List[dict] = []
         self._cue_pre_roll = False  # narration is restarting after an interruption: the HUD gets a cue first
+        # The clip the cursor was last paced through and that has not been reported finished: what the owner's browser was
+        # playing when audio stopped, which its playback_stopped report names. Forgotten once used or overtaken.
+        self._playing: Optional[_Clip] = None
 
         # The engine owns turn-taking timing, so it hands the configured waits to the session it drives.
         session = self.manager.session
@@ -423,6 +426,7 @@ class NarrationEngine:
         step to the next sentence and skip one.
         """
         self.manager.tasks.cancel("narration")
+        self._playing = None
         self.current_sentence_idx = sentence_idx
         self.current_word_idx = 0
         self.manager.update_cursor(sentence_idx=sentence_idx, word_offset=0)
@@ -467,6 +471,7 @@ class NarrationEngine:
         self._bm25_index = BM25Index.from_sentences(self.sentences)
         self.document_title = doc.title
         self._conversation_history.clear()
+        self._playing = None
         self.current_sentence_idx = 0
         self.current_word_idx = 0
         self.manager.update_cursor(sentence_idx=0, word_offset=0)
@@ -511,6 +516,24 @@ class NarrationEngine:
         logger.info("Narration paused.")
 
     # --- narration ------------------------------------------------------------------------------------------------
+
+    def resume_where_heard(self, segment_id: int, word_idx: Optional[int]) -> bool:
+        """The owner's browser says which word of `segment_id` the playhead was on when audio stopped: the next start
+        counts back from there, not from where the server's own pacing had got to. Moves the cursor (told to the tabs
+        with the next state_sync) and returns True only when the clip is the one the cursor was last paced through, is
+        still the sentence the cursor is on, and holds that word. Anything else, a report late enough that narration has
+        moved on included, changes nothing. A report is used once."""
+        clip = self._playing
+        if clip is None or word_idx is None or clip.segment_id != segment_id:
+            logger.debug("Ignoring a playback_stopped for segment %s: it is not the clip that was playing", segment_id)
+            return False
+        if self.current_sentence_idx != clip.sentence_idx or not clip.first_word <= word_idx < clip.first_word + clip.word_count:
+            logger.debug("Ignoring a playback_stopped for word %s of segment %s: the cursor is elsewhere", word_idx, segment_id)
+            return False
+        self._playing = None
+        self.current_word_idx = word_idx
+        self.manager.update_cursor(sentence_idx=clip.sentence_idx, word_offset=word_idx)
+        return True
 
     def _restart_point(self) -> tuple[int, int, str]:
         """Where narration starts: the sentence, its first word, and the text spoken from there.
@@ -614,6 +637,7 @@ class NarrationEngine:
         """
         loop = asyncio.get_running_loop()
         began = loop.time()
+        self._playing = clip
         deadline = began + clip.duration_s + self.settings.playback_ack_timeout_s
         done = self.manager.playback.done_future(clip.segment_id) if clip.segment_id is not None else None
         for offset in range(clip.word_count):
@@ -626,6 +650,7 @@ class NarrationEngine:
             await asyncio.sleep(clip.gap_s)  # no browser to add the pause between sentences
             return "played"
         if await self.manager.playback.wait_done(clip.segment_id, max(0.0, deadline - loop.time())):
+            self._playing = None
             return "played"
         return "stopped" if self.manager.generation != clip.generation else "stalled"
 
@@ -650,6 +675,7 @@ class NarrationEngine:
         """
         generation = self.manager.generation  # before the first await: this loop belongs to the audio that follows the last stop
         feeder: asyncio.Task[None] | None = None
+        self._playing = None  # a report about the stop that ended the last loop is too late: this one starts from the cursor now
         try:
             start = self._restart_point()
             if self._cue_pre_roll:

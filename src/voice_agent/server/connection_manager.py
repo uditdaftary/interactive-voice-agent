@@ -105,7 +105,10 @@ class ConnectionManager:
         self._cadence: float = 1.0
         self._sentence_idx: int = 0
         self._word_offset: int = 0
-        self._detect_to_send_ms: Optional[float] = None  # the last onset to barge_in time the hub measured; None until one is
+        # The last numbers measured, shown by every tab; None until one is. The hub measures the first, the owner's browser the other two.
+        self._detect_to_send_ms: Optional[float] = None
+        self._stop_latency_ms: Optional[float] = None
+        self._flushed_ms: Optional[float] = None
         self._generation: int = 0
 
         # Reports the language model, speech and recognizer statuses; the narration engine registers it.
@@ -453,6 +456,17 @@ class ConnectionManager:
 
         return event
 
+    def record_playback_stop(self, generation: int, flushed_ms: float, stop_latency_ms: float) -> bool:
+        """Keep what the owner's browser measured when it stopped, to show in every tab. False, and nothing kept, when
+        `generation` is not the one the latest stop created: a report that late is about audio a newer stop has replaced."""
+        with self._lock:
+            if generation != self._generation:
+                logger.debug("Ignoring playback_stopped for generation %d: the stop in force is %d", generation, self._generation)
+                return False
+            self._flushed_ms = flushed_ms
+            self._stop_latency_ms = stop_latency_ms
+        return True
+
     def trigger_barge_in(self, onset_stamp: Optional[float] = None) -> BargeInEventMessage:
         """Trigger an instantaneous barge-in: announce it, drop a transcription that is still pending (the user is
         starting a newer turn, and the newest turn wins), and switch to LISTENING, which arms its deadline and stops
@@ -572,6 +586,8 @@ class ConnectionManager:
                 sentence_idx=self._sentence_idx,
                 word_offset=self._word_offset,
                 detect_to_send_ms=self._detect_to_send_ms,
+                stop_latency_ms=self._stop_latency_ms,
+                flushed_ms=self._flushed_ms,
                 llm_status=statuses.llm_status,
                 llm_provider=statuses.llm_provider,
                 tts_status=statuses.tts_status,

@@ -30,6 +30,9 @@ from voice_agent.settings import PROVIDER_NAME_PATTERN
 # An identifier shape, not an enumerated set: the voice registry arrives in sprint S4.2.
 VOICE_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,63}$"
 MAX_QUERY_CHARS = 2000
+# What a playback_stopped report may claim: a number of milliseconds a stop could take or discard, and a word of a sentence.
+MAX_REPORTED_MS = 60_000
+MAX_WORD_IDX = 10_000
 # The HUD's default "builtin" provider sends this placeholder instead of a URL (removed with that provider in S3.1).
 BUILTIN_ENDPOINT = "in-process"
 
@@ -171,6 +174,23 @@ class PlaybackDoneMessage(BaseProtocolMessage):
     generation: Annotated[int, Field(strict=True, ge=0, description="The `generation` that clip was sent with")]
 
 
+class PlaybackStoppedMessage(BaseProtocolMessage):
+    """The owner's browser stopped a clip that was playing, because of a `barge_in` or an `audio_stop`, and says what it
+    measured. Sent once per stop; nothing is sent when nothing was playing."""
+
+    type: Literal["playback_stopped"] = "playback_stopped"
+    generation: Annotated[int, Field(strict=True, ge=0, description="The `generation` of the stop that ended the clip")]
+    segment_id: Annotated[int, Field(strict=True, ge=0, description="The `segment_id` of the clip that was playing")]
+    word_idx: Optional[Annotated[int, Field(strict=True, ge=0, le=MAX_WORD_IDX)]] = Field(
+        default=None,
+        description="The word of the sentence the playhead was on when the clip stopped; null for a clip that is not the document",
+    )
+    flushed_ms: Annotated[float, Field(strict=True, ge=0, le=MAX_REPORTED_MS, description="Queued audio discarded, the playing clip's rest included")]
+    stop_latency_ms: Annotated[
+        float, Field(strict=True, ge=0, le=MAX_REPORTED_MS, description="From the browser receiving the event to its sources being stopped")
+    ]
+
+
 class VoiceEndMessage(BaseProtocolMessage):
     """Client notification that user voice utterance has concluded."""
 
@@ -243,6 +263,7 @@ ClientMessage = Union[
     UpdateLLMConfigMessage,
     VoiceEndMessage,
     PlaybackDoneMessage,
+    PlaybackStoppedMessage,
 ]
 
 
@@ -285,6 +306,17 @@ class StateSyncMessage(BaseProtocolMessage):
             "The server's last measured time from the chunk that carried a speech onset being queued to the barge_in "
             "event being built, in milliseconds; null until one is measured"
         ),
+    )
+    stop_latency_ms: Optional[float] = Field(
+        default=None,
+        description=(
+            "The owner's browser's last measured time from receiving a stop to its sources being stopped, in milliseconds; "
+            "null until one is measured"
+        ),
+    )
+    flushed_ms: Optional[float] = Field(
+        default=None,
+        description="The audio the owner's browser last discarded when it stopped, the playing clip's rest included, in milliseconds; null until measured",
     )
     mic_owner: bool = Field(
         default=True,
@@ -605,6 +637,11 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
         if msg_type == "playback_done":
             return PlaybackDoneMessage.model_validate(
                 {"segment_id": payload.get("segment_id"), "generation": payload.get("generation")}
+            )
+
+        if msg_type == "playback_stopped":
+            return PlaybackStoppedMessage.model_validate(
+                {key: payload.get(key) for key in ("generation", "segment_id", "word_idx", "flushed_ms", "stop_latency_ms")}
             )
 
         if msg_type in ("update_config", "set_config", "configure_llm"):

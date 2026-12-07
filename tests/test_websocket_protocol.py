@@ -55,7 +55,9 @@ def test_websocket_handshake_and_initial_state_sync(isolated_app) -> None:
             assert init_msg["cadence"] == 1.0
             assert init_msg["sentence_idx"] == 0
             assert init_msg["word_offset"] == 0
-            assert init_msg["detect_to_send_ms"] is None  # nothing has been measured, so no number is shown
+            # nothing has been measured, so no number is shown
+            assert (init_msg["detect_to_send_ms"], init_msg["stop_latency_ms"], init_msg["flushed_ms"]) == (None, None, None)
+            assert "latency_ms" not in init_msg
 
             assert manager.connection_count == 1
 

@@ -387,17 +387,18 @@ code, .mono { font-family: var(--mono); font-stretch: 90%; font-variation-settin
 /* Diagnostics strip */
 .diagnostics-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1px;
+  background: var(--hair);
   border: 1px solid var(--hair);
   margin-top: 24px;
 }
 .diag-cell {
   padding: 14px 18px;
-  border-right: 1px solid var(--hair);
+  background: var(--ground);
   display: grid;
   gap: 4px;
 }
-.diag-cell:last-child { border-right: none; }
 .diag-cell .label { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
 .diag-cell .val { font-size: 16px; font-weight: 500; font-stretch: 125%; font-variation-settings: 'wdth' 125; }
 
@@ -708,12 +709,8 @@ code, .mono { font-family: var(--mono); font-stretch: 90%; font-variation-settin
 @media (max-width: 1100px) {
   .hud-grid { grid-template-columns: 1fr; }
   .diagnostics-strip { grid-template-columns: repeat(2, 1fr); }
-  .diag-cell:nth-child(2) { border-right: none; }
-  .diag-cell:nth-child(1), .diag-cell:nth-child(2) { border-bottom: 1px solid var(--hair); }
 }
 @media (max-width: 700px) {
   .app-container { padding: 16px; }
   .diagnostics-strip { grid-template-columns: 1fr; }
-  .diag-cell { border-right: none; border-bottom: 1px solid var(--hair); }
-  .diag-cell:last-child { border-bottom: none; }
 }

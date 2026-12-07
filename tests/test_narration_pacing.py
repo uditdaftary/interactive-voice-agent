@@ -252,6 +252,147 @@ async def test_the_cursor_waits_out_the_silence_the_browser_adds_before_a_later_
     assert waits.moments[WORDS - 1] == pytest.approx(0.35 + starts[1], abs=0.05)  # the second starts after it
 
 
+# --- where the listener stopped: the owner's playback_stopped report ------------------------------------------------------
+
+
+async def playing_when_cut_in() -> tuple[ConnectionManager, PlayerSocket, NarrationEngine, Any]:
+    """Narration is on the last word of sentence 0, whose clip is playing and whose successor is queued; then the user
+    cuts in (generation 1)."""
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager)
+    engine.start_narration()
+    await listener.wait_for_clips(2)
+    await until(lambda: engine.current_word_idx == WORDS - 1)
+    playing = listener.clips[0]
+    manager.trigger_barge_in()
+    await settle()  # the messages about the cut-in are out before the browser, a network trip later, can answer
+    return manager, listener, engine, playing
+
+
+async def test_a_report_moves_the_resume_word_to_the_word_that_was_heard() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, word_idx=10)
+
+    assert (engine.current_sentence_idx, engine.current_word_idx) == (0, 10)  # not the server's estimate, word 14
+    sync = listener.messages("state_sync")[-1]
+    assert (sync["sentence_idx"], sync["word_offset"]) == (0, 10)  # every tab is told
+    assert (sync["flushed_ms"], sync["stop_latency_ms"]) == (812.5, 0.4)
+    engine.start_narration()
+    await listener.wait_for_clips(3)
+    resumed = listener.messages("audio_segment")[-1]
+    assert (resumed["sentence_idx"], resumed["first_word"]) == (0, 6)  # four words of pre-roll on top of the heard word
+    await manager.tasks.cancel_all()
+
+
+async def test_a_report_for_a_stop_that_a_newer_one_replaced_changes_nothing() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, generation=manager.generation - 1)
+    await listener.report_stop(playing, engine=engine, generation=manager.generation + 1)
+
+    assert engine.current_word_idx == WORDS - 1
+    sync = manager.get_state_sync_message()
+    assert (sync.flushed_ms, sync.stop_latency_ms) == (None, None)  # a number from another stop is not shown
+    await manager.tasks.cancel_all()
+
+
+async def test_a_report_that_comes_after_narration_has_started_again_does_not_move_the_new_cursor() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+    engine.start_narration()  # the user finished speaking and narration went on: a new clip is playing
+    await listener.wait_for_clips(3)
+    await until(lambda: engine.current_word_idx == WORDS - 1)
+
+    await listener.report_stop(playing, engine=engine, word_idx=12)  # late, and for the clip before the stop
+
+    assert engine.current_word_idx == WORDS - 1
+    await manager.tasks.cancel_all()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"segment_id": 987}, id="a clip that was not playing"),
+        pytest.param({"word_idx": WORDS}, id="a word the sentence does not have"),
+        pytest.param({"word_idx": 4000}, id="a word far past the sentence"),
+        pytest.param({"word_idx": None}, id="a clip that is not the document"),
+    ],
+)
+async def test_a_report_that_does_not_fit_the_clip_that_was_playing_leaves_the_cursor(fields: dict[str, Any]) -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, **fields)
+
+    assert (engine.current_sentence_idx, engine.current_word_idx) == (0, WORDS - 1)
+    await manager.tasks.cancel_all()
+
+
+async def test_a_word_before_the_start_of_a_resumed_clip_is_not_taken() -> None:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager)
+    engine.current_sentence_idx, engine.current_word_idx = 0, 10  # the clip that plays starts at word 6
+    engine.start_narration()
+    await listener.wait_for_clips(2)
+    await until(lambda: engine.current_word_idx == WORDS - 1)
+    manager.trigger_barge_in()
+
+    await listener.report_stop(listener.clips[0], engine=engine, word_idx=2)
+
+    assert engine.current_word_idx == WORDS - 1
+    await manager.tasks.cancel_all()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"word_idx": -1}, id="a negative word"),
+        pytest.param({"flushed_ms": -1.0}, id="negative flushed audio"),
+        pytest.param({"stop_latency_ms": -0.1}, id="a negative stop time"),
+        pytest.param({"flushed_ms": 1e9}, id="an hour of flushed audio"),
+        pytest.param({"stop_latency_ms": float("nan")}, id="no number"),
+        pytest.param({"generation": -1}, id="a negative generation"),
+        pytest.param({"word_idx": True}, id="a boolean for a word"),
+        pytest.param({"word_idx": 2.5}, id="a fraction of a word"),
+        pytest.param({"segment_id": "7"}, id="text for a clip"),
+    ],
+)
+async def test_a_report_with_a_value_out_of_range_is_refused_and_nothing_is_kept(fields: dict[str, Any]) -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, **fields)
+
+    assert engine.current_word_idx == WORDS - 1
+    sync = manager.get_state_sync_message()
+    assert (sync.flushed_ms, sync.stop_latency_ms) == (None, None)
+    assert listener.messages("error")  # the sender is told, as for any message it gets wrong
+    await manager.tasks.cancel_all()
+
+
+async def test_only_the_owner_can_say_where_the_audio_stopped() -> None:
+    manager, owner, engine, playing = await playing_when_cut_in()
+    other = await tab(manager)
+
+    await other.report_stop(playing, engine=engine, word_idx=10)
+
+    assert engine.current_word_idx == WORDS - 1
+    assert manager.get_state_sync_message().flushed_ms is None
+    assert owner.messages("error") == [] and other.messages("error") == []  # dropped quietly
+    await manager.tasks.cancel_all()
+
+
+async def test_the_clip_a_next_left_behind_cannot_be_reported_into_the_new_sentence() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+    engine.next_sentence()  # a navigation ends the sentence that was playing
+
+    await listener.report_stop(playing, engine=engine, word_idx=10)
+
+    assert (engine.current_sentence_idx, engine.current_word_idx)[0] == 1
+    assert engine.current_word_idx != 10
+    await manager.tasks.cancel_all()
+
+
 # --- one sentence ahead, and no more (N16) --------------------------------------------------------------------------------
 
 

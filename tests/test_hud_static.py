@@ -24,6 +24,10 @@ REMOVED = [
     "localhost:8000",
     # Numbers the page made up: a timing added in the browser, and levels drawn from a formula.
     "0.04",
+    "showLatency",  # one number for latency whatever measured it: each of the three now says what it measures and where
+    "header-latency",
+    "diag-latency",
+    "TRUNCATION LATENCY",
     "generateSimulatedFFTBins",
     "-14.2 dB",
     # Claims the page made about the model and the machine, true or not: the server says which provider it uses.
@@ -246,3 +250,39 @@ def test_the_question_panel_label_is_never_given_a_state_the_page_made_up() -> N
     # The label follows a prompt_envelope, so a question shown before one arrives must not claim a state.
     calls = re.findall(r"(?<!function )showEnvelopeState\(([^)]*)\)", HUD_SOURCE)
     assert sorted(calls) == ["msg.state", "null", "null"]
+
+
+MEASURED_NUMBERS = [
+    ("measure-stop-latency", "Stop latency (browser)"),
+    ("measure-flushed", "Flushed audio (browser)"),
+    ("measure-detect-to-send", "Detect to send (server)"),
+]
+
+
+@pytest.mark.parametrize(("element", "label"), MEASURED_NUMBERS)
+def test_each_measured_number_says_what_it_is_and_where_it_was_measured_and_starts_as_not_measured(element: str, label: str) -> None:
+    assert f'<span class="label">{label}</span>' in HUD_SOURCE
+    assert f'<span class="val num" id="{element}">not measured</span>' in HUD_SOURCE
+    assert f"document.getElementById('{element}').textContent = formatMeasurement(" in HUD_SOURCE  # text, never markup
+
+
+def test_every_state_sync_sets_all_three_numbers_so_every_tab_shows_the_same() -> None:
+    assert "showMeasurements(msg);" in HUD_SOURCE
+    for field in ("stop_latency_ms", "flushed_ms", "detect_to_send_ms"):
+        assert f"formatMeasurement(sync.{field})" in HUD_SOURCE
+
+
+def test_the_page_follows_its_own_playhead_and_reports_where_it_stopped() -> None:
+    follow = HUD_SOURCE[HUD_SOURCE.index("followPlayhead() {") : HUD_SOURCE.index("handleJsonMessage(msg) {")]
+    assert "this.audioContext.currentTime" in follow and "requestAnimationFrame(follow)" in follow
+    stop = HUD_SOURCE[HUD_SOURCE.index("stopAudioBefore(generation) {") : HUD_SOURCE.index("setMicOwner(isOwner) {")]
+    assert "playbackStoppedMessage(" in stop
+    assert "type: 'playback_stopped'" in HUD_SOURCE
+    assert "cursor_report" not in HUD_SOURCE  # there is no cursor stream from the page: the report is sent once per stop
+
+
+def test_the_stop_latency_is_measured_with_the_browsers_own_clock_from_the_event_to_the_sources_stopping() -> None:
+    stop_clips = HUD_SOURCE[HUD_SOURCE.index("stopClips(shouldStop, receivedAt) {") : HUD_SOURCE.index("stopAllAudio() {")]
+    assert stop_clips.index("clip.src.stop()") < stop_clips.index("const stoppedAt = performance.now()")
+    assert "stopLatencyMs: stoppedAt - receivedAt" in stop_clips
+    assert "this.receivedAt = performance.now();" in HUD_SOURCE  # taken when the message arrives, before it is parsed

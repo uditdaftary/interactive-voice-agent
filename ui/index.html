@@ -72,10 +72,6 @@
         <span class="state-pill narrating" id="header-state-pill"><i></i>NARRATING</span>
       </div>
       <div class="item">
-        <span class="faint">LATENCY:</span>
-        <span class="num" id="header-latency">not measured</span>
-      </div>
-      <div class="item">
         <span class="faint">ACTIVE VOICE:</span>
         <span class="num text-white" id="header-active-voice">David Martinez</span>
       </div>
@@ -341,8 +337,16 @@
   <!-- ========================================== -->
   <section class="diagnostics-strip">
     <div class="diag-cell">
-      <span class="label">TRUNCATION LATENCY</span>
-      <span class="val num" id="diag-latency">not measured</span>
+      <span class="label">Stop latency (browser)</span>
+      <span class="val num" id="measure-stop-latency">not measured</span>
+    </div>
+    <div class="diag-cell">
+      <span class="label">Flushed audio (browser)</span>
+      <span class="val num" id="measure-flushed">not measured</span>
+    </div>
+    <div class="diag-cell">
+      <span class="label">Detect to send (server)</span>
+      <span class="val num" id="measure-detect-to-send">not measured</span>
     </div>
     <div class="diag-cell">
       <span class="label">AUDIO SAMPLE RATE</span>
@@ -1135,12 +1139,82 @@
     if (replyEl) replyEl.innerText = msg.reply ? `"${msg.reply}"` : '';
   }
 
-  // The server sends null for a latency it did not measure, and that is shown as such, never as a number.
-  function showLatency(ms) {
-    const text = (ms === null || ms === undefined) ? 'not measured' : `${Number(ms).toFixed(2)} ms`;
-    document.getElementById('header-latency').innerText = text;
-    document.getElementById('diag-latency').innerText = text;
-    return text;
+  // --- WHAT WAS MEASURED, AND WHAT WAS HEARD ---
+  // A clip is { segmentId, startTime, duration, wordTimes, firstWord, sentenceIdx } on the AudioContext clock, in seconds;
+  // wordTimes are the start of each word from the clip's own start. These functions take plain data so a test can run them.
+
+  // The index of the word the playhead is on: the last start at or before `elapsedS`, or -1 before the first.
+  function wordAtPlayhead(starts, elapsedS) {
+    let index = -1;
+    for (let i = 0; i < starts.length && starts[i] <= elapsedS; i++) index = i;
+    return index;
+  }
+
+  // The sentence and word of the document the playhead is on at `nowS`, or null when no clip of the document is playing.
+  function playheadWord(clips, nowS) {
+    for (const clip of clips) {
+      if (clip.sentenceIdx === null || nowS < clip.startTime || nowS >= clip.startTime + clip.duration) continue;
+      const heard = Math.max(0, wordAtPlayhead(clip.wordTimes, nowS - clip.startTime));
+      return { sentenceIdx: clip.sentenceIdx, wordIdx: clip.firstWord + heard };
+    }
+    return null;
+  }
+
+  // What stopping `stopped` at `nowS` discards: the audio not yet played of all of them, and which clip was playing, with the
+  // word it was on (null for a clip that is not the document). Null when none of them was playing: a stop in the gap
+  // between two clips, or with nothing to stop, has nothing to report.
+  function describeStop(stopped, nowS) {
+    let flushedS = 0;
+    let playing = null;
+    for (const clip of stopped) {
+      const end = clip.startTime + clip.duration;
+      flushedS += Math.max(0, end - Math.max(nowS, clip.startTime));
+      if (clip.segmentId !== null && nowS >= clip.startTime && nowS < end) playing = clip;
+    }
+    if (playing === null) return null;
+    const at = playheadWord([playing], nowS);
+    return { segmentId: playing.segmentId, wordIdx: at === null ? null : at.wordIdx, flushedMs: flushedS * 1000 };
+  }
+
+  // Splits `clips` into the ones a stop leaves and the ones it ends, and says what it discarded.
+  function planStop(clips, shouldStop, nowS) {
+    const stopped = clips.filter(shouldStop);
+    return { kept: clips.filter((clip) => !shouldStop(clip)), stopped, discarded: describeStop(stopped, nowS) };
+  }
+
+  function roundMs(ms) {
+    return Math.max(0, Math.round(ms * 100) / 100);
+  }
+
+  // The report the server takes: `stop` is describeStop's result with the stop latency added, `generation` the one the
+  // stop that ended the clip named.
+  function playbackStoppedMessage(stop, generation) {
+    return {
+      type: 'playback_stopped',
+      generation,
+      segment_id: stop.segmentId,
+      word_idx: stop.wordIdx,
+      flushed_ms: roundMs(stop.flushedMs),
+      stop_latency_ms: roundMs(stop.stopLatencyMs),
+    };
+  }
+
+  // While the page plays a sentence it follows the audio, not the server's estimate of it: a cursor_update for the
+  // sentence being played keeps the page's word. A different sentence is the server moving on, and applies.
+  function cursorUpdateWhilePlaying(update, heard) {
+    if (heard === null || update.sentence_idx !== heard.sentenceIdx) return update;
+    return { ...update, word_offset: undefined };
+  }
+
+  // A number the page was told, with its unit, or "not measured" for the null the server sends until it has measured one.
+  function formatMeasurement(ms) {
+    return (ms === null || ms === undefined) ? 'not measured' : `${Number(ms).toFixed(2)} ms`;
+  }
+
+  function showMeasurements(sync) {
+    document.getElementById('measure-stop-latency').textContent = formatMeasurement(sync.stop_latency_ms);
+    document.getElementById('measure-flushed').textContent = formatMeasurement(sync.flushed_ms);
+    document.getElementById('measure-detect-to-send').textContent = formatMeasurement(sync.detect_to_send_ms);
   }
 
   // --- SERVER STATUS: CHIPS AND THE ERROR LINE ---
@@ -1442,6 +1516,8 @@
   // 1 s once a connection opens.
   const RECONNECT_FIRST_MS = 1000;
   const RECONNECT_MAX_MS = 30000;
+  // The server's stop follows this tab's own within a round trip; what a stop measured is kept this long to meet it.
+  const PENDING_STOP_MS = 1000;
 
   class HUDWebSocketClient {
     constructor() {
@@ -1462,6 +1538,9 @@
       // Ordering of audio. The server announces each clip with an audio_segment message just before its blob, and a
       // stop (audio_stop, or a barge_in) names the generation the audio is in from then on: nothing older may play.
       this.pendingSegment = null;    // the announcement for the blob that comes next
+      this.receivedAt = 0;           // performance.now() when the message being handled arrived
+      this.pendingStop = null;       // what this tab's own stop measured, until the server's stop gives it a generation
+      this.followingPlayhead = false;
       this.stoppedBefore = 0;        // clips of a generation below this are dead
       this.audioEpoch = 0;           // counts this tab's own stops, which have no generation, so a clip being decoded can tell
       this.clipChain = Promise.resolve();  // the clip being decoded and scheduled, and every one queued behind it
@@ -1519,40 +1598,63 @@
 
     // Stops the clips for which shouldStop(clip) holds. Stopping a source also fires its onended, so each clip is marked
     // first: a clip that was cut off must never be reported as played.
-    stopClips(shouldStop) {
-      this.activeAudioSources = this.activeAudioSources.filter((clip) => {
-        if (!shouldStop(clip)) return true;
+    //
+    // Returns what the stop measured, or null when none of the clips was playing. `receivedAt` is when the event that
+    // asked for the stop reached the page (performance.now()): the stop latency runs from there to the sources being stopped.
+    stopClips(shouldStop, receivedAt) {
+      const nowS = this.audioContext ? this.audioContext.currentTime : 0;
+      const plan = planStop(this.activeAudioSources, shouldStop, nowS);
+      this.activeAudioSources = plan.kept;
+      for (const clip of plan.stopped) {
         clip.stopped = true;
         try { clip.src.stop(); } catch (e) {}
-        return false;
-      });
+      }
+      const stoppedAt = performance.now();
       if (this.audioContext && this.activeAudioSources.length === 0) {
         this.nextPlayTime = this.audioContext.currentTime;
       }
       if (window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
+      return plan.discarded === null ? null : { ...plan.discarded, stopLatencyMs: stoppedAt - receivedAt };
     }
 
     // This tab's own stop, for a click that does not wait for the server. It has no generation, so it ends every clip
     // received so far, one still being decoded included. A clip the server has sent but this tab has not received yet
-    // is ended by the server's audio_stop when that arrives.
+    // is ended by the server's audio_stop when that arrives. What it measured waits for that message, which names the
+    // generation the server's report needs.
     stopAllAudio() {
       this.audioEpoch++;
-      this.stopClips(() => true);
+      const stop = this.stopClips(() => true, performance.now());
+      if (stop !== null) this.pendingStop = { stop, at: performance.now() };
+    }
+
+    // What this tab's own stop measured, if the server's stop is following it: one that is not (a state_sync to PAUSED
+    // after a reply) leaves it to be dropped here once it is old, so it is never taken for a later stop.
+    takePendingStop() {
+      const pending = this.pendingStop;
+      this.pendingStop = null;
+      return pending !== null && performance.now() - pending.at < PENDING_STOP_MS ? pending.stop : null;
     }
 
     // The server stopped audio: from `generation` on, only clips of that generation or a later one may play. Clips
     // arrive in order after the stop, so this ends exactly what was queued before it. It is a statement about
     // generations only: a clip being decoded is dropped when the stop is newer than the clip's own generation, and not
     // for a stop that is older, which would lose a clip nobody has stopped and leave the server waiting for its report.
+    //
+    // The server is told where the audio stopped, once per stop and only if a clip was playing: by what this stop measured,
+    // or by what this tab's own stop just before it did.
     stopAudioBefore(generation) {
       if (!Number.isInteger(generation)) {
         this.stopAllAudio();
         return;
       }
       this.stoppedBefore = Math.max(this.stoppedBefore, generation);
-      this.stopClips((clip) => clip.generation === null || clip.generation < this.stoppedBefore);
+      const stop = this.stopClips((clip) => clip.generation === null || clip.generation < this.stoppedBefore, this.receivedAt);
+      const earlier = this.takePendingStop();
+      if (stop !== null || earlier !== null) {
+        this.send(playbackStoppedMessage(stop !== null ? stop : earlier, generation));
+      }
     }
 
     setMicOwner(isOwner) {
@@ -1603,6 +1705,7 @@
       // again. Every clip received on the old socket is ended, one still waiting in the decode chain included, so none
       // plays late and none is reported to the new connection under an id that may now belong to another clip.
       this.stopAllAudio();
+      this.pendingStop = null;  // a generation of the old socket's server would not mean anything to this one
       this.stoppedBefore = 0;
       this.pendingSegment = null;
       documentSyncTotal = null;
@@ -1662,6 +1765,7 @@
     }
 
     onMessage(event) {
+      this.receivedAt = performance.now();
       if (typeof event.data !== 'string') {
         this.handleBinaryAudio(event.data);
         return;
@@ -1744,8 +1848,19 @@
         src.start(startTime);
         this.nextPlayTime = startTime + audioBuf.duration;
 
-        const clip = { src, generation: segment ? segment.generation : null, stopped: false };
+        const clip = {
+          src,
+          generation: segment ? segment.generation : null,
+          stopped: false,
+          segmentId: segment ? segment.segmentId : null,
+          startTime,
+          duration: audioBuf.duration,
+          sentenceIdx: segment ? segment.sentenceIdx : null,
+          firstWord: segment ? segment.firstWord : 0,
+          wordTimes: segment ? segment.wordTimes : [],
+        };
         this.activeAudioSources.push(clip);
+        this.followPlayhead();
         src.onended = () => {
           const idx = this.activeAudioSources.indexOf(clip);
           if (idx !== -1) this.activeAudioSources.splice(idx, 1);
@@ -1755,6 +1870,27 @@
         console.warn("Audio buffer decode / playback error:", err);
         if (segment && !isStale()) this.reportPlayed(segment);
       }
+    }
+
+    // Moves the highlight with the audio this tab is playing, read from the AudioContext's own clock once a frame, for as long
+    // as a clip is scheduled. The server's cursor is an estimate of the same thing, and is only followed when nothing plays.
+    followPlayhead() {
+      if (this.followingPlayhead) return;
+      this.followingPlayhead = true;
+      const follow = () => {
+        if (this.activeAudioSources.length === 0 || !this.audioContext) {
+          this.followingPlayhead = false;
+          return;
+        }
+        const heard = playheadWord(this.activeAudioSources, this.audioContext.currentTime);
+        if (heard !== null && (heard.sentenceIdx !== currentSentenceIdx || heard.wordIdx !== currentWordIdx)) {
+          currentSentenceIdx = heard.sentenceIdx;
+          currentWordIdx = heard.wordIdx;
+          updateWordHighlight();
+        }
+        requestAnimationFrame(follow);
+      };
+      requestAnimationFrame(follow);
     }
 
     handleJsonMessage(msg) {
@@ -1769,7 +1905,14 @@
           this.handleBargeIn(msg);
           break;
         case 'audio_segment':
-          this.pendingSegment = { segmentId: msg.segment_id, generation: msg.generation, gapS: msg.gap_s || 0 };
+          this.pendingSegment = {
+            segmentId: msg.segment_id,
+            generation: msg.generation,
+            gapS: msg.gap_s || 0,
+            sentenceIdx: Number.isInteger(msg.sentence_idx) ? msg.sentence_idx : null,  // null: not part of the document (a reply)
+            firstWord: Number.isInteger(msg.first_word) ? msg.first_word : 0,
+            wordTimes: Array.isArray(msg.word_times) ? msg.word_times.filter(Number.isFinite) : [],
+          };
           break;
         case 'audio_stop':
           this.stopAudioBefore(msg.generation);
@@ -1853,9 +1996,7 @@
       if (msg.cadence !== undefined) {
         setCadence(msg.cadence, null, false);
       }
-      if (msg.latency_ms !== undefined) {
-        showLatency(msg.latency_ms);
-      }
+      showMeasurements(msg);
       if (msg.sentence_idx !== undefined) {
         currentSentenceIdx = msg.sentence_idx;
         currentWordIdx = msg.word_offset || 0;
@@ -1875,10 +2016,9 @@
       this.stopAudioBefore(msg.generation);
       currentState = 'BARGE_IN';
       updateStateUI();
-      const latency = showLatency(msg.latency_ms);
       const flashTag = document.getElementById('bargein-flash-tag');
       if (flashTag) {
-        flashTag.innerText = `FLUSH: ${latency}`;
+        flashTag.innerText = 'FLUSH';
         flashTag.style.display = 'block';
         setTimeout(() => {
           flashTag.style.display = 'none';
@@ -1891,7 +2031,8 @@
         currentState = 'NARRATING';
         updateStateUI();
       }
-      moveCursorFor(msg);
+      const heard = this.audioContext ? playheadWord(this.activeAudioSources, this.audioContext.currentTime) : null;
+      moveCursorFor(cursorUpdateWhilePlaying(msg, heard));
       // A sentence is patched only where the page has a sentence to patch.
       if (msg.sentence_text && currentSentenceIdx < STORY_PARAGRAPHS.length && STORY_PARAGRAPHS[currentSentenceIdx] !== msg.sentence_text) {
         STORY_PARAGRAPHS[currentSentenceIdx] = msg.sentence_text;
@@ -1934,10 +2075,6 @@
         this.lastTelemetryRms = msg.rms_db;
       }
       this.lastTelemetryTime = performance.now();
-
-      if (msg.drain_latency_ms !== undefined) {
-        showLatency(msg.drain_latency_ms);
-      }
     }
 
     handleUserSpeechTranscript(msg) {
