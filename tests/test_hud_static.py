@@ -282,7 +282,8 @@ def test_the_page_follows_its_own_playhead_and_reports_where_it_stopped() -> Non
 
 
 def test_the_stop_latency_is_measured_with_the_browsers_own_clock_from_the_event_to_the_sources_stopping() -> None:
-    stop_clips = HUD_SOURCE[HUD_SOURCE.index("stopClips(shouldStop, receivedAt) {") : HUD_SOURCE.index("stopAllAudio() {")]
+    stop_clips = HUD_SOURCE[HUD_SOURCE.index("stopClips(shouldStop, receivedAt) {") : HUD_SOURCE.index("stopAllAudio(receivedAt = performance.now()) {")]
     assert stop_clips.index("clip.src.stop()") < stop_clips.index("const stoppedAt = performance.now()")
     assert "stopLatencyMs: stoppedAt - receivedAt" in stop_clips
     assert "this.receivedAt = performance.now();" in HUD_SOURCE  # taken when the message arrives, before it is parsed
+    assert "this.stopAllAudio(this.receivedAt);" in HUD_SOURCE  # a pause the server announced is timed from its arrival

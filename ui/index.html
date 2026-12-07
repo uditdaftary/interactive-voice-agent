@@ -1622,10 +1622,11 @@
     // This tab's own stop, for a click that does not wait for the server. It has no generation, so it ends every clip
     // received so far, one still being decoded included. A clip the server has sent but this tab has not received yet
     // is ended by the server's audio_stop when that arrives. What it measured waits for that message, which names the
-    // generation the server's report needs.
-    stopAllAudio() {
+    // generation the server's report needs. `receivedAt` is when the event behind the stop reached the page: a click
+    // is its own event, and a state_sync that says PAUSED is one the page was sent.
+    stopAllAudio(receivedAt = performance.now()) {
       this.audioEpoch++;
-      const stop = this.stopClips(() => true, performance.now());
+      const stop = this.stopClips(() => true, receivedAt);
       if (stop !== null) this.pendingStop = { stop, at: performance.now() };
     }
 
@@ -1967,7 +1968,7 @@
           isPlaying = false;
           const btnLabel = document.getElementById('btn-playback-label');
           if (btnLabel) btnLabel.innerText = 'RESUME NARRATION';
-          this.stopAllAudio();
+          this.stopAllAudio(this.receivedAt);
         }
         updateStateUI();
         if ((msg.state === 'NARRATING' || msg.state === 'PAUSED') && !isVoiceListening) {
