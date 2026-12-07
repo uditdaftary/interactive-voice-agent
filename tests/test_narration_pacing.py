@@ -286,6 +286,17 @@ async def test_a_report_moves_the_resume_word_to_the_word_that_was_heard() -> No
     await manager.tasks.cancel_all()
 
 
+async def test_a_long_reply_flushed_in_one_report_is_accepted_and_recorded() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, flushed_ms=75_000.0)  # a reply is one clip and can run a minute and more
+
+    assert listener.messages("error") == []
+    assert manager.get_state_sync_message().flushed_ms == 75_000.0
+    assert engine.current_word_idx == 10  # and the word heard still counts
+    await manager.tasks.cancel_all()
+
+
 async def test_a_report_for_a_stop_that_a_newer_one_replaced_changes_nothing() -> None:
     manager, listener, engine, playing = await playing_when_cut_in()
 
@@ -351,6 +362,7 @@ async def test_a_word_before_the_start_of_a_resumed_clip_is_not_taken() -> None:
         pytest.param({"flushed_ms": -1.0}, id="negative flushed audio"),
         pytest.param({"stop_latency_ms": -0.1}, id="a negative stop time"),
         pytest.param({"flushed_ms": 1e9}, id="an hour of flushed audio"),
+        pytest.param({"flushed_ms": 600_001.0}, id="just over ten minutes of flushed audio"),
         pytest.param({"stop_latency_ms": float("nan")}, id="no number"),
         pytest.param({"generation": -1}, id="a negative generation"),
         pytest.param({"word_idx": True}, id="a boolean for a word"),

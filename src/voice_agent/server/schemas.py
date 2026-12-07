@@ -31,7 +31,8 @@ from voice_agent.settings import PROVIDER_NAME_PATTERN
 VOICE_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,63}$"
 MAX_QUERY_CHARS = 2000
 # What a playback_stopped report may claim: a number of milliseconds a stop could take or discard, and a word of a sentence.
-MAX_REPORTED_MS = 60_000
+# A reply is one clip and can run well over a minute, so ten minutes covers every real report; more is invalid.
+MAX_REPORTED_MS = 600_000
 MAX_WORD_IDX = 10_000
 # The HUD's default "builtin" provider sends this placeholder instead of a URL (removed with that provider in S3.1).
 BUILTIN_ENDPOINT = "in-process"
