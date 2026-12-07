@@ -10,6 +10,7 @@ import concurrent.futures
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -104,7 +105,7 @@ class ConnectionManager:
         self._cadence: float = 1.0
         self._sentence_idx: int = 0
         self._word_offset: int = 0
-        self._latency_ms: Optional[float] = None  # None until something measures it
+        self._detect_to_send_ms: Optional[float] = None  # the last onset to barge_in time the hub measured; None until one is
         self._generation: int = 0
 
         # Reports the language model, speech and recognizer statuses; the narration engine registers it.
@@ -120,7 +121,7 @@ class ConnectionManager:
 
         # Optional callbacks for DSP / Orchestrator integration
         self._audio_sink: Optional[Callable[[bytes], Any]] = None
-        self._barge_in_callback: Optional[Callable[[Optional[int], Optional[float]], Any]] = None
+        self._barge_in_callback: Optional[Callable[[Optional[float]], Any]] = None
         self._voice_change_callback: Optional[Callable[[str], Any]] = None
         self._mic_source_change_callback: Optional[Callable[[str], Any]] = None
 
@@ -399,17 +400,10 @@ class ConnectionManager:
         with self._lock:
             self._accumulator = acc
 
-    def update_cursor(
-        self,
-        sentence_idx: int,
-        word_offset: int,
-        latency_ms: float = 0.0,
-    ) -> None:
+    def update_cursor(self, sentence_idx: int, word_offset: int) -> None:
         with self._lock:
             self._sentence_idx = sentence_idx
             self._word_offset = word_offset
-            if latency_ms > 0:
-                self._latency_ms = latency_ms
 
     @staticmethod
     def _require_event_loop(caller: str) -> None:
@@ -423,54 +417,49 @@ class ConnectionManager:
             except RuntimeError:
                 raise RuntimeError(f"{caller} must be called on the event loop, not from another thread") from None
 
-    def announce_barge_in(
-        self,
-        flushed_samples: Optional[int] = None,
-        latency_ms: Optional[float] = None,
-    ) -> BargeInEventMessage:
+    def announce_barge_in(self, onset_stamp: Optional[float] = None) -> BargeInEventMessage:
         """Tell everyone the user has cut in: bump the generation, drop the half-recorded turn (the pre-roll stays,
         because the speech that triggered this has already begun), queue the `barge_in` event for the clients and
         invoke the registered pipeline callback. The state does not change here; a caller that moves the session
         makes the move after this, so clients see the event first. Call it on the event loop.
+
+        `onset_stamp` is the `time.perf_counter()` of the chunk whose frame started the speech. The event carries the
+        time from it to here, where the event is built and handed to the send, as `detect_to_send_ms`. A barge-in with
+        no onset frame (push-to-talk, a typed question) has none: null, and the last measured value is kept.
         """
         self._require_event_loop("announce_barge_in")
         cb = None
         with self._lock:
             self._generation += 1
-            self._latency_ms = latency_ms
             current_gen = self._generation
             cb = self._barge_in_callback
             if self._accumulator is not None:
                 self._accumulator.reset(preserve_pre_roll=True)
         self.playback.drop_all()  # whatever was being waited for was flushed with the audio
 
-        event = BargeInEventMessage(
-            latency_ms=latency_ms,
-            generation=current_gen,
-            flushed_samples=flushed_samples,
-        )
+        detect_to_send_ms = None if onset_stamp is None else round((time.perf_counter() - onset_stamp) * 1000.0, 2)
+        if detect_to_send_ms is not None:
+            with self._lock:
+                self._detect_to_send_ms = detect_to_send_ms
+        event = BargeInEventMessage(generation=current_gen, detect_to_send_ms=detect_to_send_ms)
         if self.connection_count:
             self.broadcast_json_sync(event)
 
         if cb is not None:
             try:
-                cb(flushed_samples, latency_ms)
+                cb(detect_to_send_ms)
             except Exception:  # noqa: BLE001  # one failing listener must not stop the others
                 logger.exception("Error executing barge_in_callback")
 
         return event
 
-    def trigger_barge_in(
-        self,
-        flushed_samples: Optional[int] = None,
-        latency_ms: Optional[float] = None,
-    ) -> BargeInEventMessage:
+    def trigger_barge_in(self, onset_stamp: Optional[float] = None) -> BargeInEventMessage:
         """Trigger an instantaneous barge-in: announce it, drop a transcription that is still pending (the user is
         starting a newer turn, and the newest turn wins), and switch to LISTENING, which arms its deadline and stops
         narration and any reply. Call it on the event loop; off it, this raises (see `_require_event_loop`).
         """
         self._require_event_loop("trigger_barge_in")
-        event = self.announce_barge_in(flushed_samples, latency_ms)
+        event = self.announce_barge_in(onset_stamp)
         self.tasks.cancel("stt")
         self.session.enter_listening("barge_in")
         return event
@@ -582,7 +571,7 @@ class ConnectionManager:
                 cadence=self._cadence,
                 sentence_idx=self._sentence_idx,
                 word_offset=self._word_offset,
-                latency_ms=self._latency_ms,
+                detect_to_send_ms=self._detect_to_send_ms,
                 llm_status=statuses.llm_status,
                 llm_provider=statuses.llm_provider,
                 tts_status=statuses.tts_status,
@@ -612,8 +601,8 @@ class ConnectionManager:
             # Only the current sink's id is kept; a replaced sink's entry goes with it.
             self._audio_sinks_logged.clear()
 
-    def register_barge_in_callback(self, callback: Callable[[Optional[int], Optional[float]], Any]) -> None:
-        """Register a callback invoked when barge-in is triggered."""
+    def register_barge_in_callback(self, callback: Callable[[Optional[float]], Any]) -> None:
+        """Register a callback invoked when barge-in is triggered, with the event's `detect_to_send_ms`."""
         with self._lock:
             self._barge_in_callback = callback
 

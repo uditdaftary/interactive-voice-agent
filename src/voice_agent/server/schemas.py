@@ -279,9 +279,12 @@ class StateSyncMessage(BaseProtocolMessage):
         default=0,
         description="Active word index offset within current sentence",
     )
-    latency_ms: Optional[float] = Field(
+    detect_to_send_ms: Optional[float] = Field(
         default=None,
-        description="Latest measured round-trip or drain latency in milliseconds; null when nothing was measured",
+        description=(
+            "The server's last measured time from the chunk that carried a speech onset being queued to the barge_in "
+            "event being built, in milliseconds; null until one is measured"
+        ),
     )
     mic_owner: bool = Field(
         default=True,
@@ -339,20 +342,19 @@ class VADEventMessage(BaseProtocolMessage):
 
 
 class BargeInEventMessage(BaseProtocolMessage):
-    """Sub-50ms barge-in interruption event dispatched to client HUD."""
+    """The user cut in: the audio of every older generation is dead."""
 
     type: Literal["barge_in"] = "barge_in"
-    latency_ms: Optional[float] = Field(
-        default=None,
-        description="Measured time to stop the audio, in milliseconds; null when nothing was measured",
-    )
     generation: int = Field(
         ...,
         description="Monotonically incremented generation counter invalidating stale audio",
     )
-    flushed_samples: Optional[int] = Field(
+    detect_to_send_ms: Optional[float] = Field(
         default=None,
-        description="Number of audio samples purged from the playback buffer; null when nothing was measured",
+        description=(
+            "Measured on the server: from the chunk that carried the speech onset being queued to this event being built, in "
+            "milliseconds. Null for a barge-in with no onset frame (push-to-talk, a typed question)"
+        ),
     )
 
 

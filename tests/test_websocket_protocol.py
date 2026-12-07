@@ -55,7 +55,7 @@ def test_websocket_handshake_and_initial_state_sync(isolated_app) -> None:
             assert init_msg["cadence"] == 1.0
             assert init_msg["sentence_idx"] == 0
             assert init_msg["word_offset"] == 0
-            assert init_msg["latency_ms"] is None  # nothing has been measured, so no number is shown
+            assert init_msg["detect_to_send_ms"] is None  # nothing has been measured, so no number is shown
 
             assert manager.connection_count == 1
 
@@ -105,8 +105,8 @@ def test_client_voice_start_action(isolated_app) -> None:
             barge_in_event = ws.receive_json()
             assert barge_in_event["type"] == "barge_in"
             assert barge_in_event["generation"] == 1
-            assert barge_in_event["latency_ms"] is None  # the server measures neither: null, not a constant
-            assert barge_in_event["flushed_samples"] is None
+            assert barge_in_event["detect_to_send_ms"] is None  # no onset frame in a push-to-talk press: null, not a constant
+            assert "latency_ms" not in barge_in_event and "flushed_samples" not in barge_in_event
 
             # 2. Receives updated state_sync with LISTENING
             state_event = ws.receive_json()

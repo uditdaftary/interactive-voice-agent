@@ -4,15 +4,18 @@ import asyncio
 import logging
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
 from fakes import FakeDriver, FakeInputStream, RecordingSocket
+from voice_agent.audio import hub as hub_module
 from voice_agent.audio import hybrid
 from voice_agent.audio.hub import QUEUE_BOUND, AudioHub, normalize_audio, to_pcm16
 from voice_agent.orchestrator.state_machine import SessionState
+from voice_agent.server import connection_manager as manager_module
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.settings import Settings
 from voice_agent.stt.accumulator import SpeechTurnAccumulator
@@ -72,6 +75,49 @@ async def test_speech_over_the_narration_barges_in_after_two_frames(rig: Rig) ->
 
     await rig.send(pcm(QUIET_VOICE, 10, start_frame=2))
     assert rig.manager.generation == 1  # the same stretch of speech does not barge in again
+
+
+class PerfClock:
+    """`time.perf_counter` that moves only when the test says so, for the hub (which stamps a chunk when it is put)
+    and the manager (which measures to the event)."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def test_a_barge_in_from_an_onset_is_measured_from_the_chunk_that_completed_it(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = PerfClock(100.0)
+    monkeypatch.setattr(hub_module, "time", SimpleNamespace(perf_counter=clock))
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(perf_counter=clock))
+    tab = RecordingSocket()
+    await rig.manager.connect(tab)  # type: ignore[arg-type]
+    rig.manager.session.transition("NARRATING", "test")
+
+    rig.hub.feed_browser(pcm(QUIET_VOICE, 1))  # the first loud frame, queued at 100.000
+    clock.now = 100.040
+    rig.hub.feed_browser(pcm(QUIET_VOICE, 1, start_frame=1))  # the second completes the onset, queued at 100.040
+    clock.now = 100.0425  # the consumer reaches it 2.5 ms later
+    await rig.hub.idle()
+    await tab.wait_until(lambda: bool(tab.messages("barge_in")))
+
+    assert tab.messages("barge_in")[0]["detect_to_send_ms"] == pytest.approx(2.5, abs=0.01)
+    assert rig.manager.get_state_sync_message().detect_to_send_ms == pytest.approx(2.5, abs=0.01)
+
+
+async def test_a_push_to_talk_barge_in_has_no_onset_to_measure_from(rig: Rig) -> None:
+    tab = RecordingSocket()
+    await rig.manager.connect(tab)  # type: ignore[arg-type]
+    rig.manager.session.transition("NARRATING", "test")
+
+    rig.manager.trigger_barge_in()  # what a Speak press does
+
+    await tab.wait_until(lambda: bool(tab.messages("barge_in")))
+    assert tab.messages("barge_in")[0]["detect_to_send_ms"] is None
 
 
 async def test_speech_over_a_reply_barges_in(rig: Rig) -> None:
