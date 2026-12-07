@@ -28,6 +28,12 @@ REMOVED = [
     "header-latency",
     "diag-latency",
     "TRUNCATION LATENCY",
+    # Fixed text in the strip of measured numbers, true of no one path: the microphone is 16 kHz, a WAV clip has its own
+    # rate, the page decodes at the device's. Everything left in the strip is measured or reported by the server.
+    "24,000 Hz",
+    "30.0 ms",
+    "AUDIO SAMPLE RATE",
+    "VAD EVALUATION HOP",
     "generateSimulatedFFTBins",
     "-14.2 dB",
     # Claims the page made about the model and the machine, true or not: the server says which provider it uses.
@@ -287,3 +293,12 @@ def test_the_stop_latency_is_measured_with_the_browsers_own_clock_from_the_event
     assert "stopLatencyMs: stoppedAt - receivedAt" in stop_clips
     assert "this.receivedAt = performance.now();" in HUD_SOURCE  # taken when the message arrives, before it is parsed
     assert "this.stopAllAudio(this.receivedAt);" in HUD_SOURCE  # a pause the server announced is timed from its arrival
+
+
+def test_the_diagnostics_strip_holds_only_measured_or_server_reported_values_in_sentence_case() -> None:
+    strip = HUD_SOURCE[HUD_SOURCE.index('<section class="diagnostics-strip">') : HUD_SOURCE.index("</section>", HUD_SOURCE.index('<section class="diagnostics-strip">'))]
+    labels = re.findall(r'<span class="label">([^<]*)</span>', strip)
+    assert labels == ["Stop latency (browser)", "Flushed audio (browser)", "Detect to send (server)", "Active LLM engine"]
+    # Each value starts as "not measured" or "not reported" and is set from what the server sent.
+    assert re.findall(r'<span class="val num" id="[a-z-]+">([^<]*)</span>', strip) == ["not measured"] * 3 + ["not reported"]
+    assert strip.count('class="diag-cell"') == 4
