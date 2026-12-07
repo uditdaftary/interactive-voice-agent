@@ -91,7 +91,7 @@ The HUD's diagnostics strip shows three numbers, each with its unit, or "not mea
 | --- | --- | --- |
 | Stop latency (browser) | the listening tab, with `performance.now()` | From the page receiving the event that stops the audio (`barge_in`, `audio_stop`, or its own click on Speak or next) to its audio sources being stopped |
 | Flushed audio (browser) | the listening tab | The audio it discarded: what was left of the clip that was playing, plus every clip queued behind it, in milliseconds of sound |
-| Detect to send (server) | the audio hub and connection manager, with `time.perf_counter()` | From the chunk that carried the start of your speech being queued to the `barge_in` event being built for the tabs. A Speak press has no such chunk, so it leaves this number as it was |
+| Detect to send (server) | the audio hub and connection manager, with `time.perf_counter()` | From the chunk that completed the onset (the detector's second speech frame, by default) being queued to the `barge_in` event being built for the tabs. A Speak press has no such chunk, so it leaves this number as it was |
 
 The listening tab sends `playback_stopped` (the stop's generation, the clip, the word under the playhead, and the first two numbers) once for each stop that ended a clip that was playing. Nothing is sent when nothing was playing, as in the gap between two sentences. The server keeps a report only from the listening tab and only for the stop in force: a report for an older stop, or for a clip that is no longer the one narration is on, changes nothing. A report that is accepted moves the resume word to the word that was heard, and the restart goes back four words from there.
 

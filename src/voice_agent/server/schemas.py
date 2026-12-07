@@ -304,8 +304,8 @@ class StateSyncMessage(BaseProtocolMessage):
     detect_to_send_ms: Optional[float] = Field(
         default=None,
         description=(
-            "The server's last measured time from the chunk that carried a speech onset being queued to the barge_in "
-            "event being built, in milliseconds; null until one is measured"
+            "The server's last measured time from the chunk that completed a speech onset (the detector's second speech "
+            "frame, by default) being queued to the barge_in event being built, in milliseconds; null until one is measured"
         ),
     )
     stop_latency_ms: Optional[float] = Field(
@@ -385,8 +385,9 @@ class BargeInEventMessage(BaseProtocolMessage):
     detect_to_send_ms: Optional[float] = Field(
         default=None,
         description=(
-            "Measured on the server: from the chunk that carried the speech onset being queued to this event being built, in "
-            "milliseconds. Null for a barge-in with no onset frame (push-to-talk, a typed question)"
+            "Measured on the server: from the chunk that completed the speech onset (the detector's second speech frame, by "
+            "default) being queued to this event being built, in milliseconds. Null for a barge-in with no onset frame "
+            "(push-to-talk, a typed question)"
         ),
     )
 
