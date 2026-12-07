@@ -23,7 +23,7 @@ from voice_agent.llm.client import (
 )
 from voice_agent.llm.intents import classify_local, greeting_reply
 from voice_agent.llm.prompt import HISTORY_MESSAGES, build_messages
-from voice_agent.server.connection_manager import ConnectionManager, Statuses
+from voice_agent.server.connection_manager import ClipWords, ConnectionManager, Statuses
 from voice_agent.server.schemas import (
     CursorUpdateMessage,
     ErrorMessage,
@@ -32,6 +32,7 @@ from voice_agent.server.schemas import (
 )
 from voice_agent.settings import Settings, load_settings
 from voice_agent.tts.backends import Synthesizer, build_tts
+from voice_agent.tts.word_times import clip_word_times, wav_duration_s
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,8 @@ class _Synthesis:
     sentence_idx: int
     first_word: int  # the sentence's word that the audio starts at: 0, or a few before the stop point on a restart
     word_count: int  # words in the audio
-    duration_s: float  # the estimate: steps the word cursor, and is the length a missing report is waited for beyond
+    duration_s: float  # the clip's length (its WAV header's, else the estimate): the length a missing report is waited for beyond
+    word_times: tuple[float, ...]  # when each word starts, in seconds from the clip's start: one per word, never fewer
     gap_s: float  # the pause the browser adds before this clip when it follows another
     audio: bytes | None  # None: every synthesizer failed, so there is nothing to play or to wait for
 
@@ -83,6 +85,7 @@ class _Clip:
     synthesis: _Synthesis
     segment_id: int | None
     generation: int  # the audio generation it was sent under
+    lead_s: float = 0.0  # the silence the browser adds before the clip, which the cursor waits out too
     played: asyncio.Event = field(default_factory=asyncio.Event, compare=False)  # set once the loop has played it
 
     @property
@@ -100,6 +103,10 @@ class _Clip:
     @property
     def duration_s(self) -> float:
         return self.synthesis.duration_s
+
+    @property
+    def word_times(self) -> tuple[float, ...]:
+        return self.synthesis.word_times
 
     @property
     def gap_s(self) -> float:
@@ -542,11 +549,16 @@ class NarrationEngine:
         cadence = self.manager.cadence or 1.0
         speech = await self.tts.synthesize(text, voice_id, cadence)
         self.manager.refresh_statuses()
+        words = text.split() or [""]  # one start per word, and at least one: the cursor indexes the list
+        duration_s = self._estimated_duration_s(text, cadence)
+        if speech is not None and speech.mime == "audio/wav":
+            duration_s = wav_duration_s(speech.data) or duration_s
         return _Synthesis(
             sentence_idx=sentence_idx,
             first_word=first_word,
-            word_count=max(1, len(text.split())),
-            duration_s=self._estimated_duration_s(text, cadence),
+            word_count=len(words),
+            duration_s=duration_s,
+            word_times=tuple(clip_word_times(words, speech.word_times if speech is not None else None, duration_s)),
             gap_s=self.settings.inter_sentence_pause_s / cadence,
             audio=speech.data if speech is not None and speech.data else None,
         )
@@ -577,11 +589,11 @@ class NarrationEngine:
                     silent = None
                 await room.acquire()
                 segment_id = None
+                lead_s = 0.0 if first else synthesis.gap_s
                 if synthesis.audio:
-                    segment_id = await self.manager.send_audio(
-                        synthesis.audio, gap_s=0.0 if first else synthesis.gap_s, generation=generation
-                    )
-                clip = _Clip(synthesis, segment_id, generation)
+                    words = ClipWords(synthesis.sentence_idx, synthesis.first_word, synthesis.word_times)
+                    segment_id = await self.manager.send_audio(synthesis.audio, gap_s=lead_s, generation=generation, words=words)
+                clip = _Clip(synthesis, segment_id, generation, lead_s if segment_id is not None else 0.0)
                 if segment_id is None:
                     room.release()  # nothing is out, so this sentence holds no slot
                     silent = clip
@@ -596,27 +608,37 @@ class NarrationEngine:
         """Step the word cursor through the clip that is playing, and wait for the browser to say it has finished.
 
         Returns "played", "stalled" (the report never came) or "stopped" (audio was stopped under it). The cursor goes
-        word by word at the estimated rate, stops at the last word, and moves on only when the clip is done, so it is
-        never ahead of what the listener hears. A clip with nothing to report is paced by the estimate alone.
+        to each word at the start time the clip carries (the silence the browser adds first included), stops at the
+        last word, and moves on only when the clip is done, so it is never ahead of what the listener hears. A clip with
+        nothing to report is paced by the same times over its estimated length.
         """
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + clip.duration_s + self.settings.playback_ack_timeout_s
+        began = loop.time()
+        deadline = began + clip.duration_s + self.settings.playback_ack_timeout_s
         done = self.manager.playback.done_future(clip.segment_id) if clip.segment_id is not None else None
-        step_s = clip.duration_s / clip.word_count
         for offset in range(clip.word_count):
+            if offset and await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
+                break
             await self._show_word(clip.sentence_idx, clip.first_word + offset)
-            if done is None:
-                await asyncio.sleep(step_s)
-            else:
-                await asyncio.wait({done}, timeout=step_s)
-                if done.done():
-                    break
+        if done is None:
+            await self._wait_until(began + clip.duration_s, None)
         if clip.segment_id is None:
             await asyncio.sleep(clip.gap_s)  # no browser to add the pause between sentences
             return "played"
         if await self.manager.playback.wait_done(clip.segment_id, max(0.0, deadline - loop.time())):
             return "played"
         return "stopped" if self.manager.generation != clip.generation else "stalled"
+
+    @staticmethod
+    async def _wait_until(moment: float, done: "asyncio.Future[bool] | None") -> bool:
+        """Wait until the loop's clock reaches `moment`, or until `done` resolves. True when it resolved. Always yields
+        once, so a cancel is delivered even when the moment has passed."""
+        delay = max(0.0, moment - asyncio.get_running_loop().time())
+        if done is None:
+            await asyncio.sleep(delay)
+            return False
+        await asyncio.wait({done}, timeout=delay)
+        return done.done()
 
     async def _narration_loop(self) -> None:
         """Narrate, one sentence ahead of the listener and no more.

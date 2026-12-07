@@ -198,7 +198,15 @@ def test_bidirectional_binary_pcm_audio_streaming(isolated_app) -> None:
             segment_id = asyncio.run(manager.send_audio(synth_chunk, gap_s=0.25))
 
             announcement = receive_event(ws)  # the chunk was heard, so a vad_event may come first
-            assert announcement == {"type": "audio_segment", "segment_id": segment_id, "generation": 0, "gap_s": 0.25}
+            assert announcement == {
+                "type": "audio_segment",
+                "segment_id": segment_id,
+                "generation": 0,
+                "gap_s": 0.25,
+                "sentence_idx": None,
+                "first_word": 0,
+                "word_times": [],
+            }
             client_received = ws.receive_bytes()
             assert client_received == synth_chunk
             assert len(client_received) == 960

@@ -10,7 +10,7 @@ import pytest
 
 from fakes import FakeLLM, FakeSearch, FakeTts, PlayerSocket
 from voice_agent.document.parser import DocumentContent
-from voice_agent.server.connection_manager import ConnectionManager
+from voice_agent.server.connection_manager import ClipWords, ConnectionManager
 from voice_agent.server.narration import NarrationEngine
 from voice_agent.server.playback import PlaybackTracker
 from voice_agent.settings import Settings
@@ -134,8 +134,26 @@ async def test_a_clip_is_announced_right_before_it_and_only_the_owner_gets_eithe
     assert owner.frames == ["audio_segment", "blob"]
     assert owner.blobs == [CLIP]
     announcement = owner.messages("audio_segment")[0]
-    assert announcement == {"type": "audio_segment", "segment_id": segment_id, "generation": 0, "gap_s": 0.35}
+    assert announcement == {
+        "type": "audio_segment",
+        "segment_id": segment_id,
+        "generation": 0,
+        "gap_s": 0.35,
+        "sentence_idx": None,  # not part of the document: a reply has no words to follow
+        "first_word": 0,
+        "word_times": [],
+    }
     assert other.frames == [] and other.blobs == []
+
+
+async def test_a_clip_of_the_document_carries_the_words_it_speaks_and_when_each_starts() -> None:
+    manager = ConnectionManager()
+    (owner,) = await listeners(manager, 1)
+
+    await manager.send_audio(CLIP, words=ClipWords(sentence_idx=3, first_word=4, word_times=(0.0, 0.25, 0.8)))
+
+    announcement = owner.messages("audio_segment")[0]
+    assert (announcement["sentence_idx"], announcement["first_word"], announcement["word_times"]) == (3, 4, [0.0, 0.25, 0.8])
 
 
 async def test_segments_are_numbered_in_the_order_they_are_sent() -> None:

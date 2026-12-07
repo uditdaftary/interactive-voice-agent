@@ -459,6 +459,14 @@ class AudioSegmentMessage(BaseProtocolMessage):
     segment_id: int = Field(..., description="Echoed back in `playback_done` when the clip has finished playing")
     generation: int = Field(..., description="A clip older than the newest `audio_stop` or `barge_in` must not play")
     gap_s: float = Field(default=0.0, description="Silence the browser adds before the clip starts")
+    sentence_idx: Optional[int] = Field(
+        default=None, description="The sentence of the document the clip speaks; null for a clip that is not part of it (a reply)"
+    )
+    first_word: int = Field(default=0, description="The word of that sentence the clip starts at: 0, or a few before a resume point")
+    word_times: List[float] = Field(
+        default_factory=list,
+        description="Start of each word the clip speaks, in seconds from the clip's start: one per word from `first_word` on",
+    )
 
 
 class AudioStopMessage(BaseProtocolMessage):

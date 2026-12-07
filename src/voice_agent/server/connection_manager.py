@@ -38,6 +38,15 @@ SEND_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
+class ClipWords:
+    """Which words of the document a clip speaks and when each starts, in seconds from the clip's start."""
+
+    sentence_idx: int
+    first_word: int
+    word_times: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class Statuses:
     """What the HUD is told about the pieces the session depends on. Compared as a whole to see whether anything changed."""
 
@@ -486,7 +495,9 @@ class ConnectionManager:
             message = AudioStopMessage(generation=generation).model_dump_json()
             await self._fan_out(lambda ws: ws.send_text(message))
 
-    async def send_audio(self, data: bytes, *, gap_s: float = 0.0, generation: Optional[int] = None) -> Optional[int]:
+    async def send_audio(
+        self, data: bytes, *, gap_s: float = 0.0, generation: Optional[int] = None, words: Optional[ClipWords] = None
+    ) -> Optional[int]:
         """Send one clip to the owner, announced by an `audio_segment` right before it, and return its segment id.
         None when nobody owns the audio (the caller paces by an estimate) or the send failed.
 
@@ -497,20 +508,30 @@ class ConnectionManager:
         The clip belongs to `generation`, by default the one current when this is called; a caller that made the clip
         over a longer time passes the one it started in. If audio is stopped before it is sent, it is dropped and None
         is returned: sending it under the newer generation would play it after the stop.
+
+        `words` says which words of the document the clip speaks and when each starts, so the owner's page can follow
+        the audio; a clip that is not part of the document (a reply) has none.
         """
         if self.owner is None:
             return None
         if generation is None:
             generation = self.generation
-        return await asyncio.shield(self.tasks.spawn(self._send_audio(data, gap_s, generation), "audio"))
+        return await asyncio.shield(self.tasks.spawn(self._send_audio(data, gap_s, generation, words), "audio"))
 
-    async def _send_audio(self, data: bytes, gap_s: float, generation: int) -> Optional[int]:
+    async def _send_audio(self, data: bytes, gap_s: float, generation: int, words: Optional[ClipWords]) -> Optional[int]:
         async with self._audio_lock:
             owner = self.owner
             if owner is None or generation != self.generation:
                 return None
             segment_id = self.playback.register(generation, owner)
-            announcement = AudioSegmentMessage(segment_id=segment_id, generation=generation, gap_s=gap_s)
+            announcement = AudioSegmentMessage(
+                segment_id=segment_id,
+                generation=generation,
+                gap_s=gap_s,
+                sentence_idx=words.sentence_idx if words else None,
+                first_word=words.first_word if words else 0,
+                word_times=list(words.word_times) if words else [],
+            )
             try:
                 await asyncio.wait_for(self._send_clip(owner, announcement.model_dump_json(), data), SEND_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001  # the owner is gone or stalled: dropped and logged here

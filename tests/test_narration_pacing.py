@@ -3,8 +3,10 @@ sentence starts again a few words before the stop point (D7, N16)."""
 
 import asyncio
 import dataclasses
+import io
 import json
 import logging
+import wave
 from collections.abc import Callable
 from typing import Any
 
@@ -14,6 +16,8 @@ from fakes import FailingTts, FakeLLM, FakeSearch, FakeTts, PlayerSocket, wait_f
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.server.narration import NarrationEngine
 from voice_agent.settings import Settings
+from voice_agent.tts.backends import SpeechAudio
+from voice_agent.tts.word_times import word_start_times
 
 WORDS = 15
 
@@ -43,6 +47,31 @@ class GateTts(FakeTts):
             self.reached.set()
             await self.release.wait()
         return await super().__call__(text, voice_id, cadence)
+
+
+class TimedTts(FakeTts):
+    """A synthesizer that returns what a real one does: a format, and word boundaries when it has them. `boundaries` is
+    called with the text spoken and returns the starts, or None."""
+
+    def __init__(self, mime: str, audio: bytes, boundaries: Callable[[str], list[float] | None] = lambda text: None) -> None:
+        super().__init__()
+        self.mime = mime
+        self.audio = audio
+        self.boundaries = boundaries
+
+    async def synthesize(self, text: str, voice_id: str, cadence: float) -> SpeechAudio:
+        self.calls.append((text, voice_id, cadence))
+        return SpeechAudio(self.audio, self.mime, self.boundaries(text))
+
+
+def wav_of(seconds: float, rate: int = 8000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(rate)
+        clip.writeframes(b"\x00\x00" * int(seconds * rate))
+    return buffer.getvalue()
 
 
 class SelectiveTts(FakeTts):
@@ -103,6 +132,124 @@ async def settle() -> None:
 
 def cursor(socket: PlayerSocket) -> list[tuple[int, int]]:
     return [(m["sentence_idx"], m["word_offset"]) for m in socket.messages("cursor_update")]
+
+
+# --- word times on the wire, and the cursor paced by them ----------------------------------------------------------------
+
+# A reading rate that makes the estimate a real length: 15 words at 2.5 a second take 6 s.
+REAL_RATE = dataclasses.replace(Settings.fast(), words_per_s=2.5, min_sentence_s=0.0)
+
+
+async def first_announcement(tts: Any, settings: Settings | None = None) -> tuple[dict[str, Any], NarrationEngine]:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=tts, settings=settings)
+    engine.start_narration()
+    await listener.wait_for_clips(1)
+    announcement = listener.messages("audio_segment")[0]
+    await manager.tasks.cancel_all()
+    return announcement, engine
+
+
+async def test_edge_boundaries_with_one_start_per_word_are_sent_unchanged() -> None:
+    boundaries = [0.1 * index for index in range(WORDS)]
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: boundaries)
+
+    announcement, _ = await first_announcement(tts, REAL_RATE)
+
+    assert announcement["word_times"] == boundaries
+    assert (announcement["sentence_idx"], announcement["first_word"]) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "boundaries",
+    [pytest.param(lambda text: [0.0, 0.5, 1.0], id="the engine split the words differently"), pytest.param(lambda text: None, id="none reported")],
+)
+async def test_other_boundaries_and_other_backends_get_the_estimate_over_the_estimated_length(
+    boundaries: Callable[[str], list[float] | None],
+) -> None:
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, boundaries)
+
+    announcement, _ = await first_announcement(tts, REAL_RATE)
+
+    assert announcement["word_times"] == word_start_times(BOOK[0].split(), WORDS / 2.5)
+    assert len(announcement["word_times"]) == WORDS  # one for every word, so the page cannot index past the end
+
+
+async def test_a_wav_clip_is_estimated_over_the_length_its_header_gives() -> None:
+    tts = TimedTts("audio/wav", wav_of(2.0))
+
+    announcement, _ = await first_announcement(tts, REAL_RATE)
+
+    assert announcement["word_times"] == pytest.approx(word_start_times(BOOK[0].split(), 2.0))
+    assert announcement["word_times"][-1] < 2.0
+
+
+async def test_a_resumed_sentence_sends_times_only_for_the_words_it_speaks() -> None:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, settings=REAL_RATE)
+    engine.current_sentence_idx, engine.current_word_idx = 0, 10  # it stopped at word 10: the restart is a few words back
+
+    engine.start_narration()
+    await listener.wait_for_clips(1)
+    announcement = listener.messages("audio_segment")[0]
+    await manager.tasks.cancel_all()
+
+    assert announcement["first_word"] == 6
+    assert len(announcement["word_times"]) == WORDS - 6
+
+
+class Waits:
+    """Stands in for the engine's wait: remembers each moment the cursor was asked to wait for, as seconds after the
+    clip began, and does not wait. So the times the cursor follows are checked without any time passing."""
+
+    def __init__(self) -> None:
+        self.moments: list[float] = []
+
+    async def __call__(self, moment: float, done: Any) -> bool:
+        loop = asyncio.get_running_loop()
+        self.moments.append(moment - loop.time())  # the clock has not moved: this is the offset from the start of the clip
+        await asyncio.sleep(0)
+        return False
+
+
+async def test_the_cursor_steps_to_each_word_at_its_own_start_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = Waits()
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    starts = [0.0, 0.1, 0.1, 0.9, 1.0] + [2.0 + index for index in range(WORDS - 5)]
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts)
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=tts)
+
+    engine.start_narration()
+    await listener.wait_for_clips(1)
+    await until(lambda: len(cursor(listener)) >= WORDS + 1)  # the loop's own update, then one for each word
+    await manager.tasks.cancel_all()
+
+    assert waits.moments[: WORDS - 1] == pytest.approx(starts[1:], abs=0.05)  # not a uniform step: the gaps are the clip's
+    assert [word for _, word in cursor(listener)][1 : WORDS + 1] == list(range(WORDS))  # the first update is the loop's own, before the audio
+
+
+async def test_the_cursor_waits_out_the_silence_the_browser_adds_before_a_later_clip(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = Waits()
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    settings = dataclasses.replace(Settings.fast(), inter_sentence_pause_s=0.35)
+    starts = [0.5 * index for index in range(WORDS)]
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts), settings=settings)
+
+    engine.start_narration()
+    await listener.wait_for_clips(2)
+    await listener.ack()  # the first clip is over: the second one starts
+    await until(lambda: len(waits.moments) >= 2 * (WORDS - 1))
+    await manager.tasks.cancel_all()
+
+    assert [clip.gap_s for clip in listener.clips[:2]] == [0.0, pytest.approx(0.35)]
+    assert waits.moments[0] == pytest.approx(starts[1], abs=0.05)  # the first clip has no silence before it
+    assert waits.moments[WORDS - 1] == pytest.approx(0.35 + starts[1], abs=0.05)  # the second starts after it
 
 
 # --- one sentence ahead, and no more (N16) --------------------------------------------------------------------------------
