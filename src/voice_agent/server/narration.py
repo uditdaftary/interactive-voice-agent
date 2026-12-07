@@ -641,7 +641,9 @@ class NarrationEngine:
         deadline = began + clip.duration_s + self.settings.playback_ack_timeout_s
         done = self.manager.playback.done_future(clip.segment_id) if clip.segment_id is not None else None
         for offset in range(clip.word_count):
-            if offset and await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
+            # Each word, the first included, is shown when its audio starts: after the silence before the clip, and after
+            # the clip's own lead-in to its first word.
+            if await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
                 break
             await self._show_word(clip.sentence_idx, clip.first_word + offset)
         if done is None:

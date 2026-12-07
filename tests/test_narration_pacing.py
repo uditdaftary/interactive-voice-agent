@@ -204,23 +204,26 @@ class Waits:
     """Stands in for the engine's wait: remembers each moment the cursor was asked to wait for, as seconds after the
     clip began, and does not wait. So the times the cursor follows are checked without any time passing."""
 
-    def __init__(self) -> None:
+    def __init__(self, probe: Callable[[], int] = lambda: 0) -> None:
         self.moments: list[float] = []
+        self.shown: list[int] = []  # what `probe` read at each wait: how many words the cursor had shown by then
+        self.probe = probe
 
     async def __call__(self, moment: float, done: Any) -> bool:
         loop = asyncio.get_running_loop()
         self.moments.append(moment - loop.time())  # the clock has not moved: this is the offset from the start of the clip
+        self.shown.append(self.probe())
         await asyncio.sleep(0)
         return False
 
 
-async def test_the_cursor_steps_to_each_word_at_its_own_start_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    waits = Waits()
-    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
-    starts = [0.0, 0.1, 0.1, 0.9, 1.0] + [2.0 + index for index in range(WORDS - 5)]
-    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts)
+async def test_the_cursor_shows_each_word_when_its_audio_starts_the_first_one_included(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = ConnectionManager()
     listener = await tab(manager)
+    waits = Waits(probe=lambda: len(cursor(listener)))
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    starts = [0.2, 0.3, 0.3, 1.1, 1.2] + [2.0 + index for index in range(WORDS - 5)]  # the engine's first boundary is late
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts)
     engine = make_engine(manager, tts=tts)
 
     engine.start_narration()
@@ -228,7 +231,9 @@ async def test_the_cursor_steps_to_each_word_at_its_own_start_time(monkeypatch: 
     await until(lambda: len(cursor(listener)) >= WORDS + 1)  # the loop's own update, then one for each word
     await manager.tasks.cancel_all()
 
-    assert waits.moments[: WORDS - 1] == pytest.approx(starts[1:], abs=0.05)  # not a uniform step: the gaps are the clip's
+    assert waits.moments[:WORDS] == pytest.approx(starts, abs=0.05)  # not a uniform step: the gaps are the clip's
+    # At the wait for word k the cursor has shown only the loop's own update and words 0 to k-1: a word is not shown before its wait.
+    assert waits.shown[:WORDS] == [1 + k for k in range(WORDS)]
     assert [word for _, word in cursor(listener)][1 : WORDS + 1] == list(range(WORDS))  # the first update is the loop's own, before the audio
 
 
@@ -236,20 +241,20 @@ async def test_the_cursor_waits_out_the_silence_the_browser_adds_before_a_later_
     waits = Waits()
     monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
     settings = dataclasses.replace(Settings.fast(), inter_sentence_pause_s=0.35)
-    starts = [0.5 * index for index in range(WORDS)]
+    starts = [0.2 + 0.5 * index for index in range(WORDS)]
     manager = ConnectionManager()
     listener = await tab(manager)
     engine = make_engine(manager, tts=TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts), settings=settings)
 
     engine.start_narration()
-    await listener.wait_for_clips(2)
+    await listener.wait_for_clips(2)  # the second is sent while the first is still playing: the browser queues it behind
     await listener.ack()  # the first clip is over: the second one starts
-    await until(lambda: len(waits.moments) >= 2 * (WORDS - 1))
+    await until(lambda: len(waits.moments) >= 2 * WORDS)
     await manager.tasks.cancel_all()
 
     assert [clip.gap_s for clip in listener.clips[:2]] == [0.0, pytest.approx(0.35)]
-    assert waits.moments[0] == pytest.approx(starts[1], abs=0.05)  # the first clip has no silence before it
-    assert waits.moments[WORDS - 1] == pytest.approx(0.35 + starts[1], abs=0.05)  # the second starts after it
+    assert waits.moments[0] == pytest.approx(starts[0], abs=0.05)  # the first clip has no silence before it
+    assert waits.moments[WORDS] == pytest.approx(0.35 + starts[0], abs=0.05)  # the second starts after it, and after its own lead-in
 
 
 # --- where the listener stopped: the owner's playback_stopped report ------------------------------------------------------
