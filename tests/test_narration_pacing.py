@@ -257,6 +257,29 @@ async def test_the_cursor_waits_out_the_silence_the_browser_adds_before_a_later_
     assert waits.moments[WORDS] == pytest.approx(0.35 + starts[0], abs=0.05)  # the second starts after it, and after its own lead-in
 
 
+async def test_a_clip_sent_after_the_one_before_was_reported_played_has_no_silence_to_wait_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = Waits()
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    settings = dataclasses.replace(Settings.fast(), inter_sentence_pause_s=0.35)
+    tts = GateTts(BOOK[1])  # synthesis is slower than playback: the second sentence is not ready when the first ends
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=tts, settings=settings)
+
+    engine.start_narration()
+    await tts.reached.wait()
+    await listener.wait_for_clips(1)
+    await listener.ack()
+    await settle()  # the loop has taken the report
+    tts.release.set()
+    await listener.wait_for_clips(2)
+    await until(lambda: len(waits.moments) >= 2 * WORDS)
+    await manager.tasks.cancel_all()
+
+    assert listener.clips[1].gap_s == pytest.approx(0.35)  # the browser is asked as ever, and adds nothing behind a clip that has ended
+    assert waits.moments[WORDS] == pytest.approx(0.0, abs=0.05)  # so the cursor does not wait for a silence nobody heard
+
+
 # --- where the listener stopped: the owner's playback_stopped report ------------------------------------------------------
 
 

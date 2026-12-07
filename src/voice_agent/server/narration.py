@@ -602,6 +602,7 @@ class NarrationEngine:
         index, first_word, text = start
         first = True
         silent: _Clip | None = None  # the sentence just before this one, if there was nothing to play for it
+        previous: _Clip | None = None  # the clip sent just before this one
         try:
             while True:
                 synthesis = await self._synthesize(index, first_word, text)
@@ -612,15 +613,22 @@ class NarrationEngine:
                     silent = None
                 await room.acquire()
                 segment_id = None
-                lead_s = 0.0 if first else synthesis.gap_s
+                gap_s = 0.0 if first else synthesis.gap_s  # what the browser is asked to add
                 if synthesis.audio:
                     words = ClipWords(synthesis.sentence_idx, synthesis.first_word, synthesis.word_times)
-                    segment_id = await self.manager.send_audio(synthesis.audio, gap_s=lead_s, generation=generation, words=words)
-                clip = _Clip(synthesis, segment_id, generation, lead_s if segment_id is not None else 0.0)
+                    segment_id = await self.manager.send_audio(synthesis.audio, gap_s=gap_s, generation=generation, words=words)
+                # The browser adds the gap only behind a clip that is still playing (it starts a clip at the later of now and
+                # the end of the one before, plus the gap). A clip sent after the one before was reported played starts at
+                # once, so the cursor does not wait out a silence the listener did not get. Sent just as the previous one is
+                # ending, the browser may add part of the gap: the cursor then runs up to `gap_s` early, never late.
+                behind_a_playing_clip = previous is not None and not previous.played.is_set()
+                lead_s = gap_s if segment_id is not None and behind_a_playing_clip else 0.0
+                clip = _Clip(synthesis, segment_id, generation, lead_s)
                 if segment_id is None:
                     room.release()  # nothing is out, so this sentence holds no slot
                     silent = clip
                 clips.put_nowait(clip)
+                previous = clip
                 first = False
                 index = (index + 1) % len(self.sentences)
                 first_word, text = 0, self.sentences[index]
