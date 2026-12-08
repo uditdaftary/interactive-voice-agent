@@ -164,6 +164,18 @@ async def test_a_device_that_disappears_pauses_the_session_with_a_message_and_re
     assert rig.manager.tasks.get("narration") is None
 
 
+async def test_a_device_that_disappears_tells_every_tab_the_output_is_the_browser_again(rig: Rig) -> None:
+    """The HUD shows the output from the state it is sent: with no state_sync after the fall back, its choice would
+    still read "host" while the page is the one that plays."""
+    await rig.manager.switch_audio_output("host")
+    await rig.manager.broadcast_state()
+    assert rig.tab.messages("state_sync")[-1]["audio_output"] == "host"
+
+    rig.driver.stream.lose()
+
+    await rig.tab.wait_until(lambda: rig.tab.messages("state_sync")[-1]["audio_output"] == "browser", timeout_s=2)
+
+
 async def test_a_clip_waiting_for_room_when_the_device_disappears_is_released() -> None:
     rig = await build(queue_seconds=0.1)
     try:
