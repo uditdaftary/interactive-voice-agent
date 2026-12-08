@@ -170,6 +170,18 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
 6. **Binary PCM Audio Frame**:
    - Format: 24kHz 16-bit Mono PCM (Little-Endian int16).
    - Ingested directly into `AudioIngestionBridge` when `mic_source == "browser"`.
+7. **Choose the audio output**:
+   ```json
+   {"type": "set_audio_output", "output": "browser" | "host"}
+   ```
+   `host` plays the agent's voice through the server machine's output device. If it cannot be opened the server sends
+   `output_error` and stays on the output it had. What is playing stops as a pause stops it.
+8. **Say what is near the speakers**:
+   ```json
+   {"type": "set_host_output", "output": "speakers" | "headset"}
+   ```
+   Only while the output is `host`. With `speakers`, speech heard while the host plays neither interrupts the agent nor
+   starts a hands-free turn (Speak still does); with `headset` it does.
 
 ### 5.2. Server -> Client WebSocket Protocol (JSON & Binary PCM)
 1. **State Sync (`state_sync`)**:
@@ -254,6 +266,13 @@ In regex-based sentence boundary tokenizers, periods inside abbreviations (`Dr.`
    ```
    - Sent to every connection when audio is stopped (pause, navigation, new document, new owner). Clips of an older
      generation must not play.
+9. **Output error (`output_error`)**:
+   ```json
+   {"type": "output_error", "detail": "the host audio output stopped: the output stream stopped"}
+   ```
+   - Sent to every connection when the host's output device could not be opened, or stopped while it played. A stopped
+     device also pauses the session and returns to the browser output; `state_sync` then carries `audio_output: "browser"`.
+     `state_sync` also carries `audio_output` and `host_output`.
 
 ### 5.3. Hybrid Audio Ingestion Architecture
 ```
