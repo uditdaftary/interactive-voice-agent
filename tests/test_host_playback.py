@@ -263,6 +263,22 @@ async def test_a_pause_drains_once_and_reports_the_same_numbers(rig: Rig) -> Non
     assert rig.manager.state == "PAUSED"
 
 
+async def test_a_pause_tells_every_tab_the_numbers_its_drain_measured(rig: Rig) -> None:
+    """A barge-in measures before the session moves, so the move's state_sync carries the numbers. A pause moves first and
+    drains after, and the host has no browser to report back, so the server sends the numbers itself."""
+    await start_and_queue(rig)
+    rig.pull(2 * SAMPLES_PER_WORD)
+
+    rig.engine.pause_narration()
+
+    def last_sync() -> dict[str, Any]:
+        return rig.tab.messages("state_sync")[-1]
+
+    await rig.tab.wait_until(lambda: last_sync()["state"] == "PAUSED" and last_sync()["flushed_ms"] is not None, timeout_s=2)
+    assert last_sync()["flushed_ms"] == rig.manager.get_state_sync_message().flushed_ms
+    assert last_sync()["stop_latency_ms"] is not None
+
+
 async def test_a_stop_with_nothing_playing_reports_no_numbers(rig: Rig) -> None:
     rig.manager.trigger_barge_in()
 

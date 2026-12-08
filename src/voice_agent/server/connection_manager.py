@@ -590,20 +590,25 @@ class ConnectionManager:
             self._generation += 1
             generation = self._generation
         self.playback.drop_all()
-        self._drain_host(generation)
+        measured = self._drain_host(generation)
         if self.connection_count:
             self._post(lambda: self._send_stop(generation), None, "stop_audio")
+            if measured:
+                # A browser reports its numbers back, and the report is announced. The host has no one to report, and a
+                # pause makes its state_sync before the drain, so the numbers would stay unseen until the next change.
+                self.broadcast_state_sync()
 
-    def _drain_host(self, generation: int) -> None:
+    def _drain_host(self, generation: int) -> bool:
         """The host output's half of a stop: one drain, and its numbers are the stop's numbers (a drain that dropped
-        nothing has none, like a browser with nothing playing, which sends no report)."""
+        nothing has none, like a browser with nothing playing, which sends no report). True when numbers were kept."""
         host = self._host
         if host is None or self.audio_output != "host":
-            return
+            return False
         self._host_clips.clear()
         report = host.drain()
-        if report.flushed_ms > 0:
-            self.record_playback_stop(generation, round(report.flushed_ms, 3), round(report.stop_latency_ms, 3))
+        if report.flushed_ms <= 0:
+            return False
+        return self.record_playback_stop(generation, round(report.flushed_ms, 3), round(report.stop_latency_ms, 3))
 
     async def _send_stop(self, generation: int) -> None:
         async with self._audio_lock:
