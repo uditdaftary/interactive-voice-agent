@@ -378,7 +378,9 @@ class AudioHub:
         """One 30 ms frame, in this order: the detector, the barge-in, the accumulator, the end of the turn.
 
         With hands-free off the detector still runs (the meter moves) but decides nothing: no barge-in, and no turn
-        except one held by Speak, which `voice_start` and `voice_end` segment. This holds for every source.
+        except one held by Speak, which `voice_start` and `voice_end` segment. This holds for every source. It is also
+        so while the host's speakers are playing and `host_output` is `speakers`: what the microphone hears then is the
+        agent's own voice.
         """
         vad = self.vad
         is_speech = vad.process_frame(frame)
@@ -386,7 +388,7 @@ class AudioHub:
 
         manager = self._manager
         session = manager.session
-        hands_free = manager.hands_free
+        hands_free = manager.hands_free and not manager.speakers_are_playing()
         started_speaking = is_speech and not self._speaking
         self._speaking = is_speech
         if started_speaking and hands_free and session.state in ("NARRATING", "REPLYING"):

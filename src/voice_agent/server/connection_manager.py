@@ -369,6 +369,16 @@ class ConnectionManager:
         """Make `output` the speakers `audio_output` "host" plays through. It is opened by a switch to "host", not here."""
         self._host = output
 
+    def speakers_are_playing(self) -> bool:
+        """Whether the machine's speakers are making sound that the microphone would take for the user: the output is the
+        host's, `host_output` says `speakers`, and they are playing, or just did. The speech detector asks this for every
+        frame, and while it holds a speech onset neither interrupts the agent nor starts a turn (Speak still does both).
+        With `headset`, or the browser as the output, it is never true."""
+        with self._lock:
+            host = self._host
+            guarded = self._audio_output == "host" and self._host_output_kind == "speakers"
+        return guarded and host is not None and host.is_playing()
+
     def add_output_listener(self, listener: Callable[[], None]) -> None:
         """Call `listener()` after the audio output has changed (and the audio that was playing has been stopped)."""
         self._output_listeners.append(listener)
