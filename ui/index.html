@@ -1064,7 +1064,8 @@
     // What this click's own stop threw away, if it stopped a clip; the server's barge_in then sets the same tag.
     const flashTag = document.getElementById('bargein-flash-tag');
     if (flashTag) {
-      flashTag.innerText = flushLabel(wsClient.pendingStop === null ? null : wsClient.pendingStop.stop);
+      const pending = freshPendingStop(wsClient.pendingStop, performance.now(), PENDING_STOP_MS);
+      flashTag.innerText = flushLabel(pending === null ? null : pending.stop);
       flashTag.style.display = 'block';
     }
 
@@ -1171,6 +1172,12 @@
   function planStop(clips, shouldStop, nowS) {
     const stopped = clips.filter(shouldStop);
     return { kept: clips.filter((clip) => !shouldStop(clip)), stopped, discarded: describeStop(stopped, nowS) };
+  }
+
+  // What this tab's own stop measured, if it is recent enough to belong to the stop the server is about to name; null once it is
+  // old, so a stop that was never followed by the server's is not taken for a later one.
+  function freshPendingStop(pending, nowMs, maxAgeMs) {
+    return pending !== null && nowMs - pending.at < maxAgeMs ? pending : null;
   }
 
   function roundMs(ms) {
@@ -1623,15 +1630,16 @@
     stopAllAudio(receivedAt = performance.now()) {
       this.audioEpoch++;
       const stop = this.stopClips(() => true, receivedAt);
-      if (stop !== null) this.pendingStop = { stop, at: performance.now() };
+      // A stop that stops nothing drops an old pending one, so it is not shown again for this click.
+      this.pendingStop = stop !== null ? { stop, at: performance.now() } : freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS);
     }
 
     // What this tab's own stop measured, if the server's stop is following it: one that is not (a state_sync to PAUSED
     // after a reply) leaves it to be dropped here once it is old, so it is never taken for a later stop.
     takePendingStop() {
-      const pending = this.pendingStop;
+      const pending = freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS);
       this.pendingStop = null;
-      return pending !== null && performance.now() - pending.at < PENDING_STOP_MS ? pending.stop : null;
+      return pending === null ? null : pending.stop;
     }
 
     // The server stopped audio: from `generation` on, only clips of that generation or a later one may play. Clips

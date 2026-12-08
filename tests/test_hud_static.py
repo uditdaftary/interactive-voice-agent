@@ -309,4 +309,13 @@ def test_the_flash_tag_is_in_sentence_case_and_says_what_the_page_flushed() -> N
     tag = HUD_SOURCE[HUD_SOURCE.index('id="bargein-flash-tag"') :][:200]
     assert "Stopped" in tag
     assert "flashTag.innerText = flushLabel(stop);" in HUD_SOURCE  # a barge_in event
-    assert "flashTag.innerText = flushLabel(wsClient.pendingStop === null ? null : wsClient.pendingStop.stop);" in HUD_SOURCE  # a Speak press
+    # A Speak press shows the stop this tab just made, and only while it is recent: an old one is not shown again.
+    assert "const pending = freshPendingStop(wsClient.pendingStop, performance.now(), PENDING_STOP_MS);" in HUD_SOURCE
+    assert "flashTag.innerText = flushLabel(pending === null ? null : pending.stop);" in HUD_SOURCE
+
+
+def test_a_stop_that_stops_nothing_drops_an_old_pending_stop_and_a_speak_press_ignores_one() -> None:
+    stop_all = HUD_SOURCE[HUD_SOURCE.index("    stopAllAudio(receivedAt = performance.now()) {") :][:500]
+    assert "freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS)" in stop_all
+    take = HUD_SOURCE[HUD_SOURCE.index("    takePendingStop() {") :][:300]
+    assert "freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS)" in take

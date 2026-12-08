@@ -761,3 +761,16 @@ def test_a_number_is_shown_with_its_unit_and_null_is_not_measured() -> None:
 def test_the_flash_tag_says_how_much_was_flushed_when_the_page_knows_and_that_it_stopped_when_it_does_not() -> None:
     labels = call_hud_function("flushLabel", [[None], [{"flushedMs": 8546.67}], [{"flushedMs": 0}], [{"flushedMs": 290.0}]])
     assert labels == ["Stopped", "Flushed 8.5 s", "Flushed 0.0 s", "Flushed 0.3 s"]
+
+
+def test_a_pending_stop_counts_only_while_it_is_recent() -> None:
+    results = call_hud_function(
+        "freshPendingStop",
+        [
+            [None, 5000, 1000],
+            [{"stop": {"flushedMs": 800}, "at": 4500}, 5000, 1000],  # half a second old: the server's stop is following it
+            [{"stop": {"flushedMs": 800}, "at": 4000}, 5000, 1000],  # exactly the limit: no longer
+            [{"stop": {"flushedMs": 800}, "at": 100}, 5000, 1000],  # minutes after a pause: never shown for a later Speak
+        ],
+    )
+    assert results == [None, {"stop": {"flushedMs": 800}, "at": 4500}, None, None]
