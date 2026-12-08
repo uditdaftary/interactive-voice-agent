@@ -46,14 +46,18 @@ def test_atomic_ring_buffer_drain_latency_benchmark() -> None:
     test_audio = np.ones(48000, dtype=np.int16) * 1000  # 2 seconds of audio
     fade_ms = 2.0
     iterations = 1000
+    # A drain keeps an unconsumed fade tail, so play the last one out; every timed drain then builds a fade.
+    played = np.empty(64, dtype=np.int16)
 
     # Warm up caches and JIT paths
     for _ in range(50):
+        rb.read_into(played)
         rb.write(test_audio)
         rb.drain(fade_ms=fade_ms)
 
     times_ms = []
     for _ in range(iterations):
+        rb.read_into(played)
         rb.write(test_audio)
         t0 = time.perf_counter()
         rb.drain(fade_ms=fade_ms)

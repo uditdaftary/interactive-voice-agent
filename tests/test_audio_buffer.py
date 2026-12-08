@@ -231,7 +231,9 @@ def test_micro_fadeout_on_drain():
     buf = AudioRingBuffer(capacity_samples=24000, sample_rate=24000)
     constant_val = 10000
     drain_times_ms = []
+    played = np.empty(64, dtype=np.int16)
     for _ in range(200):
+        buf.read_into(played)  # play the last tail out so each drain builds a fade
         buf.write(np.full(1000, constant_val, dtype=np.int16))
         t0 = time.perf_counter()
         buf.drain()
@@ -396,3 +398,44 @@ def test_concurrent_threads_safety():
         t.join(timeout=1.0)
         
     assert len(errors) == 0, f"Concurrent thread errors: {errors}"
+
+
+def test_second_drain_keeps_the_unconsumed_fade_tail():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    buf.write(np.full(100, 10000, dtype=np.int16))
+    buf.drain()
+    first_tail = buf.fadeout_tail.copy()
+
+    buf.drain()
+
+    assert np.array_equal(buf.fadeout_tail, first_tail)
+    out = np.full(100, -1, dtype=np.int16)
+    assert buf.read_into(out) == len(first_tail)
+    assert np.array_equal(out[: len(first_tail)], first_tail)
+    assert np.all(out[len(first_tail):] == 0)
+
+
+def test_second_drain_drops_audio_queued_behind_the_tail_without_a_second_fade():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    buf.write(np.full(100, 10000, dtype=np.int16))
+    buf.drain()
+    first_tail = buf.fadeout_tail.copy()
+    buf.write(np.full(100, 20000, dtype=np.int16), generation=buf.generation)
+
+    buf.drain()
+
+    assert buf.generation == 2
+    assert buf.available_read() == 0
+    assert np.array_equal(buf.fadeout_tail, first_tail)
+
+
+def test_drain_after_a_partly_played_tail_keeps_the_rest_of_it():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    buf.write(np.full(100, 10000, dtype=np.int16))
+    buf.drain()
+    first_tail = buf.fadeout_tail.copy()
+    buf.read_into(np.empty(20, dtype=np.int16))
+
+    buf.drain()
+
+    assert np.array_equal(buf.fadeout_tail, first_tail[20:])

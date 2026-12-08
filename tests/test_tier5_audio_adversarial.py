@@ -209,7 +209,9 @@ def test_micro_fadeout_edge_cases() -> None:
     assert len(rb.fadeout_tail) == 1
     assert rb.fadeout_tail[0] == 0  # 1-sample edge case sets zero
 
-    # 3. 0ms fadeout drain
+    # 3. 0ms fadeout drain (the 1-sample tail from step 2 is played out first; a pending tail is kept)
+    rb.read_into(np.empty(8, dtype=np.int16))
+    assert rb.fadeout_tail is None
     rb.write(np.full(100, 5000, dtype=np.int16))
     rb.drain(fade_ms=0.0)
     assert rb.fadeout_tail is None
@@ -419,14 +421,18 @@ def test_atomic_buffer_drain_latency_stress_1000_iterations() -> None:
     test_audio = np.ones(48000, dtype=np.int16) * 1000  # 2 seconds
     fade_ms = 2.0
     iterations = 1000
+    # A drain keeps an unconsumed fade tail, so play the last one out; every timed drain then builds a fade.
+    played = np.empty(64, dtype=np.int16)
 
     # Warmup
     for _ in range(50):
+        rb.read_into(played)
         rb.write(test_audio)
         rb.drain(fade_ms=fade_ms)
 
     times_ms = []
     for _ in range(iterations):
+        rb.read_into(played)
         rb.write(test_audio)
         t0 = time.perf_counter()
         rb.drain(fade_ms=fade_ms)

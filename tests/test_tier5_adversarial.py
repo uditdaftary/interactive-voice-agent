@@ -436,9 +436,12 @@ def test_rapid_barge_in_cycling_100_iterations_sub_0_05ms_law() -> None:
     rb = AudioRingBuffer(capacity_samples=24000 * 5, sample_rate=24000)
     iterations = 100
     test_chunk = np.ones(2400, dtype=np.int16) * 500  # 100ms chunk
+    # A drain keeps an unconsumed fade tail, so play the last one out; every timed drain then builds a fade.
+    played = np.empty(64, dtype=np.int16)
 
     # Warm up memory allocator and numpy paths (aligning with Tier 4 benchmark protocol)
     for _ in range(50):
+        rb.read_into(played)
         rb.write(test_chunk)
         rb.drain(fade_ms=2.0)
 
@@ -447,6 +450,7 @@ def test_rapid_barge_in_cycling_100_iterations_sub_0_05ms_law() -> None:
 
     for i in range(iterations):
         # Pre-fill buffer
+        rb.read_into(played)
         written = rb.write(test_chunk, generation=rb.generation)
         assert written == len(test_chunk)
         assert rb.size == len(test_chunk)

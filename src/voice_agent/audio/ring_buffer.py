@@ -164,11 +164,18 @@ class AudioRingBuffer:
         Increments generation fence to invalidate in-flight TTS chunks.
         Extracts up to 2ms of audio from the read position, attenuates via a half-cosine
         window to 0 amplitude, and stores in fadeout_tail to eliminate DAC step-discontinuity clicks.
+
+        A drain while an earlier fade tail is still unconsumed keeps that tail: the output is
+        already fading to silence, so the audio queued behind it has not been heard and is
+        dropped without a second fade.
         """
         with self.lock:
             self.generation += 1
+            tail_pending = self.fadeout_tail is not None and len(self.fadeout_tail) > 0
             fade_samples = min(int(round(self.sample_rate * (fade_ms / 1000.0))), self.size)
-            if fade_samples > 0:
+            if tail_pending:
+                pass
+            elif fade_samples > 0:
                 end1 = min(fade_samples, self.capacity - self.read_pos)
                 raw = np.empty(fade_samples, dtype=np.int16)
                 raw[:end1] = self.buffer[self.read_pos : self.read_pos + end1]
