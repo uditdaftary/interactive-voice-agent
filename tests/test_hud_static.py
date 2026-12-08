@@ -302,3 +302,11 @@ def test_the_diagnostics_strip_holds_only_measured_or_server_reported_values_in_
     # Each value starts as "not measured" or "not reported" and is set from what the server sent.
     assert re.findall(r'<span class="val num" id="[a-z-]+">([^<]*)</span>', strip) == ["not measured"] * 3 + ["not reported"]
     assert strip.count('class="diag-cell"') == 4
+
+
+def test_the_flash_tag_is_in_sentence_case_and_says_what_the_page_flushed() -> None:
+    assert HUD_SOURCE.replace("FLUSHED", "").count("FLUSH") == 0  # the old tag; STATE_PILLS' FLUSHED is another label
+    tag = HUD_SOURCE[HUD_SOURCE.index('id="bargein-flash-tag"') :][:200]
+    assert "Stopped" in tag
+    assert "flashTag.innerText = flushLabel(stop);" in HUD_SOURCE  # a barge_in event
+    assert "flashTag.innerText = flushLabel(wsClient.pendingStop === null ? null : wsClient.pendingStop.stop);" in HUD_SOURCE  # a Speak press

@@ -756,3 +756,8 @@ def test_the_page_keeps_its_own_word_for_the_sentence_it_plays_and_takes_the_ser
 
 def test_a_number_is_shown_with_its_unit_and_null_is_not_measured() -> None:
     assert call_hud_function("formatMeasurement", [[None], [0], [3.456], [812.5]]) == ["not measured", "0.00 ms", "3.46 ms", "812.50 ms"]
+
+
+def test_the_flash_tag_says_how_much_was_flushed_when_the_page_knows_and_that_it_stopped_when_it_does_not() -> None:
+    labels = call_hud_function("flushLabel", [[None], [{"flushedMs": 8546.67}], [{"flushedMs": 0}], [{"flushedMs": 290.0}]])
+    assert labels == ["Stopped", "Flushed 8.5 s", "Flushed 0.0 s", "Flushed 0.3 s"]

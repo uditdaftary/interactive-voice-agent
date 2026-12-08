@@ -238,7 +238,7 @@
               [VAD SENSITIVITY // SUB-50MS ATOMIC DRAIN]
             </div>
             <div id="bargein-flash-tag" class="visualizer-overlay-right num" style="color:var(--critical-ink); display:none;">
-              FLUSH
+              Stopped
             </div>
           </div>
 
@@ -1061,10 +1061,10 @@
     currentState = 'BARGE_IN';
     updateStateUI();
 
-    // The flush time comes from the server's barge_in message; until it arrives the tag carries no number.
+    // What this click's own stop threw away, if it stopped a clip; the server's barge_in then sets the same tag.
     const flashTag = document.getElementById('bargein-flash-tag');
     if (flashTag) {
-      flashTag.innerText = 'FLUSH';
+      flashTag.innerText = flushLabel(wsClient.pendingStop === null ? null : wsClient.pendingStop.stop);
       flashTag.style.display = 'block';
     }
 
@@ -1200,6 +1200,11 @@
   // A number the page was told, with its unit, or "not measured" for the null the server sends until it has measured one.
   function formatMeasurement(ms) {
     return (ms === null || ms === undefined) ? 'not measured' : `${Number(ms).toFixed(2)} ms`;
+  }
+
+  // The tag that flashes when audio is cut: how much sound the page threw away, when it measured that, else that it stopped.
+  function flushLabel(stop) {
+    return stop === null ? 'Stopped' : `Flushed ${(stop.flushedMs / 1000).toFixed(1)} s`;
   }
 
   function showMeasurements(sync) {
@@ -1636,17 +1641,21 @@
     //
     // The server is told where the audio stopped, once per stop and only if a clip was playing: by what this stop measured,
     // or by what this tab's own stop just before it did.
+    //
+    // Returns what was reported, or null when no clip was playing.
     stopAudioBefore(generation) {
       if (!Number.isInteger(generation)) {
         this.stopAllAudio();
-        return;
+        return null;
       }
       this.stoppedBefore = Math.max(this.stoppedBefore, generation);
       const stop = this.stopClips((clip) => clip.generation === null || clip.generation < this.stoppedBefore, this.receivedAt);
       const earlier = this.takePendingStop();
-      if (stop !== null || earlier !== null) {
-        this.send(playbackStoppedMessage(stop !== null ? stop : earlier, generation));
+      const reported = stop !== null ? stop : earlier;
+      if (reported !== null) {
+        this.send(playbackStoppedMessage(reported, generation));
       }
+      return reported;
     }
 
     setMicOwner(isOwner) {
@@ -2005,12 +2014,12 @@
     }
 
     handleBargeIn(msg) {
-      this.stopAudioBefore(msg.generation);
+      const stop = this.stopAudioBefore(msg.generation);
       currentState = 'BARGE_IN';
       updateStateUI();
       const flashTag = document.getElementById('bargein-flash-tag');
       if (flashTag) {
-        flashTag.innerText = 'FLUSH';
+        flashTag.innerText = flushLabel(stop);
         flashTag.style.display = 'block';
         setTimeout(() => {
           flashTag.style.display = 'none';
