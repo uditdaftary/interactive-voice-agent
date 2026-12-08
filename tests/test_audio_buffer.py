@@ -439,3 +439,85 @@ def test_drain_after_a_partly_played_tail_keeps_the_rest_of_it():
     buf.drain()
 
     assert np.array_equal(buf.fadeout_tail, first_tail[20:])
+
+
+class _CreationSpy:
+    NAMES = ("zeros", "empty", "linspace", "arange", "ones", "full", "array", "zeros_like", "empty_like",
+             "ascontiguousarray")
+
+    def __init__(self):
+        self.calls = []
+        self._patch = pytest.MonkeyPatch()
+
+    def __enter__(self):
+        for name in self.NAMES:
+            original = getattr(np, name)
+
+            def spy(*args, _name=name, _original=original, **kwargs):
+                self.calls.append(_name)
+                return _original(*args, **kwargs)
+
+            self._patch.setattr(np, name, spy)
+        return self.calls
+
+    def __exit__(self, *exc):
+        self._patch.undo()
+
+
+def test_drain_and_int16_read_into_create_no_arrays():
+    buf = AudioRingBuffer(capacity_samples=2000, sample_rate=24000)
+    data = np.full(1500, 9000, dtype=np.int16)
+    mono = np.empty(480, dtype=np.int16)
+    column = np.empty((480, 1), dtype=np.int16)
+    for fade_ms in (0.0, 0.01, 2.0, 7.5, 20.0, 400.0):
+        buf.write(data, generation=buf.generation)
+        with _CreationSpy() as created:
+            buf.drain(fade_ms=fade_ms)
+            buf.read_into(mono)
+            buf.read_into(column)
+        assert created == [], f"fade {fade_ms}: {created}"
+        buf.read_into(mono)
+
+
+def test_drain_and_read_into_allocate_no_sample_storage():
+    import tracemalloc
+
+    buf = AudioRingBuffer(capacity_samples=24000, sample_rate=24000)
+    data = np.full(2400, 9000, dtype=np.int16)
+    out = np.empty(480, dtype=np.int16)
+    for _ in range(3):  # warm up lazily created numpy and interpreter state
+        buf.write(data)
+        buf.drain(fade_ms=20.0)
+        buf.read_into(out)
+    buf.write(data)
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        buf.drain(fade_ms=20.0)  # measured near 600 bytes of array views; one float64 temporary alone is 3840
+        buf.read_into(out)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak - before < 2000, f"drain and read_into allocated {peak - before} bytes"
+
+
+def test_drain_returns_the_samples_it_dropped():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    buf.write(np.full(700, 5, dtype=np.int16))
+    buf.read(100)
+    assert buf.drain() == 600
+    assert buf.drain() == 0
+
+
+def test_a_drain_fade_is_capped_at_the_preallocated_maximum():
+    buf = AudioRingBuffer(capacity_samples=48000, sample_rate=24000)
+    buf.write(np.full(24000, 8000, dtype=np.int16))
+    buf.drain(fade_ms=500.0)
+    assert len(buf.fadeout_tail) == 480  # 20 ms at 24 kHz
+
+
+def test_read_into_refuses_a_buffer_that_is_not_int16():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    with pytest.raises(TypeError):
+        buf.read_into(np.zeros(10, dtype=np.float32))

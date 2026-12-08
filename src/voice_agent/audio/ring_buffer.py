@@ -2,14 +2,22 @@ import threading
 from typing import Optional, Union
 import numpy as np
 
+# The longest fade a drain can apply. The fade-tail storage is sized for it up front.
+MAX_FADE_MS = 20.0
+
 
 class AudioRingBuffer:
     """Thread-safe circular ring buffer for real-time PCM audio streaming.
-    
-    Guarantees sub-millisecond instant drain (<5ms) with a 2ms click-free half-cosine
-    micro-fadeout to eliminate step discontinuities during barge-in interruptions.
-    Provides zero-allocation read_into for PortAudio callbacks, generation fencing
-    against stale/zombie audio re-injection, and monotonic playhead tracking.
+
+    A drain drops everything queued and plays a short half-cosine fade-out from the
+    read position, so an interruption does not end on a step that clicks. A write
+    can carry a generation, and the buffer refuses writes from a generation that a
+    drain has since retired. The playhead counts samples played.
+
+    Allocation: the fade-tail storage and the window scratch are allocated once in the
+    constructor. `drain()` and the int16 `read_into()` allocate no sample storage (they
+    create only small array views); `tests/test_audio_buffer.py` pins this. `write()`
+    allocates when it has to convert its input, and `read()` returns a new array.
     """
 
     def __init__(self, capacity_samples: int = 48000 * 5, sample_rate: int = 24000):
@@ -26,13 +34,24 @@ class AudioRingBuffer:
         self.size = 0
         self.generation = 0
         self.total_samples_played = 0
-        self.fadeout_tail: Optional[np.ndarray] = None
         self.lock = threading.Lock()
 
-        # Precompute default 2ms half-cosine micro-fadeout window to eliminate dynamic allocation on critical drain path
-        self._default_fade_samples = max(2, int(round(self.sample_rate * 0.002)))
-        t = np.linspace(0.0, np.pi, self._default_fade_samples, endpoint=True)
-        self._cached_fade_window = 0.5 * (1.0 + np.cos(t))
+        # The fade tail lives in fixed storage; [_tail_pos, _tail_len) is what is still unplayed.
+        self._max_fade_samples = max(2, int(round(sample_rate * MAX_FADE_MS / 1000.0)))
+        self._tail_store = np.zeros(self._max_fade_samples, dtype=np.int16)
+        self._tail_pos = 0
+        self._tail_len = 0
+        self._fade_ramp = np.arange(self._max_fade_samples, dtype=np.float64)
+        self._fade_window = np.zeros(self._max_fade_samples, dtype=np.float64)
+        self._fade_raw = np.zeros(self._max_fade_samples, dtype=np.float64)
+
+    @property
+    def fadeout_tail(self) -> Optional[np.ndarray]:
+        """The unplayed part of the fade-out tail, or None. A view of the buffer's own storage."""
+        with self.lock:
+            if self._tail_pos < self._tail_len:
+                return self._tail_store[self._tail_pos : self._tail_len]
+            return None
 
     @property
     def available_write(self) -> int:
@@ -63,7 +82,7 @@ class AudioRingBuffer:
     def is_actively_playing(self) -> bool:
         """Returns True if any audio or fadeout tail is queued for output."""
         with self.lock:
-            return self.size > 0 or (self.fadeout_tail is not None and len(self.fadeout_tail) > 0)
+            return self.size > 0 or self._tail_pos < self._tail_len
 
     def write(self, data: Union[np.ndarray, bytes, bytearray, memoryview], generation: Optional[int] = None) -> int:
         """Write audio into circular buffer with generation fencing and format normalization.
@@ -158,75 +177,84 @@ class AudioRingBuffer:
             self.size += length
             return length
 
-    def drain(self, fade_ms: float = 2.0):
-        """Instantaneously drop all pending audio with 2ms half-cosine micro-fadeout (< 5ms).
+    def drain(self, fade_ms: float = 2.0) -> int:
+        """Drop all queued audio at once, with a short half-cosine fade-out, and return the samples dropped.
 
-        Increments generation fence to invalidate in-flight TTS chunks.
-        Extracts up to 2ms of audio from the read position, attenuates via a half-cosine
-        window to 0 amplitude, and stores in fadeout_tail to eliminate DAC step-discontinuity clicks.
+        Increments the generation fence, so writes from before the drain are refused. The fade
+        is taken from the audio at the read position and attenuated to zero, so the output does
+        not end on a step. It is capped at MAX_FADE_MS.
 
-        A drain while an earlier fade tail is still unconsumed keeps that tail: the output is
+        A drain while an earlier fade tail is still unplayed keeps that tail: the output is
         already fading to silence, so the audio queued behind it has not been heard and is
         dropped without a second fade.
         """
         with self.lock:
             self.generation += 1
-            tail_pending = self.fadeout_tail is not None and len(self.fadeout_tail) > 0
-            fade_samples = min(int(round(self.sample_rate * (fade_ms / 1000.0))), self.size)
-            if tail_pending:
-                pass
-            elif fade_samples > 0:
-                end1 = min(fade_samples, self.capacity - self.read_pos)
-                raw = np.empty(fade_samples, dtype=np.int16)
-                raw[:end1] = self.buffer[self.read_pos : self.read_pos + end1]
-                end2 = fade_samples - end1
-                if end2 > 0:
-                    raw[end1:] = self.buffer[0:end2]
-
-                if fade_samples > 1:
-                    if fade_samples == len(self._cached_fade_window):
-                        window = self._cached_fade_window
-                    else:
-                        t = np.linspace(0.0, np.pi, fade_samples, endpoint=True)
-                        window = 0.5 * (1.0 + np.cos(t))
-                    self.fadeout_tail = np.round(raw * window).astype(np.int16)
-                else:
-                    self.fadeout_tail = np.zeros(1, dtype=np.int16)
-            else:
-                self.fadeout_tail = None
-
+            dropped = self.size
+            if self._tail_pos >= self._tail_len:
+                self._tail_pos = 0
+                self._tail_len = 0
+                fade_samples = min(
+                    int(round(self.sample_rate * (fade_ms / 1000.0))), self.size, self._max_fade_samples
+                )
+                if fade_samples > 0:
+                    self._start_fade(fade_samples)
             self.read_pos = 0
             self.write_pos = 0
             self.size = 0
+            return dropped
+
+    def _start_fade(self, fade_samples: int) -> None:
+        """Fill the fade-tail storage from the read position. Caller holds the lock; allocates no storage."""
+        tail = self._tail_store[:fade_samples]
+        if fade_samples > 1:
+            # Everything is computed in preallocated float64 scratch: mixing int16 into a float
+            # ufunc would make numpy allocate a cast buffer.
+            raw = self._fade_raw[:fade_samples]
+            end1 = min(fade_samples, self.capacity - self.read_pos)
+            raw[:end1] = self.buffer[self.read_pos : self.read_pos + end1]
+            if fade_samples > end1:
+                raw[end1:] = self.buffer[0 : fade_samples - end1]
+            window = self._fade_window[:fade_samples]
+            np.multiply(self._fade_ramp[:fade_samples], np.pi / (fade_samples - 1), out=window)
+            np.cos(window, out=window)
+            window += 1.0
+            window *= 0.5
+            np.multiply(raw, window, out=raw)
+            np.rint(raw, out=raw)
+            tail[:] = raw
+        else:
+            tail[0] = 0
+        self._tail_len = fade_samples
 
     def read_into(self, outdata: np.ndarray) -> int:
-        """Zero-allocation read directly into PortAudio callback buffer outdata.
+        """Fill a PortAudio output buffer (int16, mono or (frames, channels)) from the queue.
 
-        Zero-pads (silence-pads) any buffer underrun deficit.
-        Consumes micro-fadeout tail first if available.
-        Updates monotonic playhead tracking.
-        Returns the number of valid audio samples written.
+        Plays the fade tail first, then the queued audio, and zero-pads any shortfall. Allocates no
+        sample storage. Advances the playhead, and returns the number of audio samples written
+        (the padding is not counted).
         """
         if outdata is None or not isinstance(outdata, np.ndarray):
             return 0
-        samples_requested = outdata.shape[0] if outdata.ndim > 0 else 0
+        if outdata.dtype != np.int16 or outdata.ndim not in (1, 2):
+            raise TypeError(f"read_into fills int16 buffers of 1 or 2 dimensions, got {outdata.dtype} with {outdata.ndim}")
+        samples_requested = outdata.shape[0]
         if samples_requested <= 0:
             return 0
 
         with self.lock:
             filled = 0
-            had_active_tail = self.fadeout_tail is not None and len(self.fadeout_tail) > 0
+            had_active_tail = self._tail_pos < self._tail_len
 
-            # 1. Consume micro-fadeout tail if present
-            if self.fadeout_tail is not None and len(self.fadeout_tail) > 0:
-                tail_len = len(self.fadeout_tail)
-                take = min(tail_len, samples_requested)
-                self._copy_to_outdata(outdata, 0, self.fadeout_tail[:take])
+            # 1. Consume the fade tail if present
+            if had_active_tail:
+                take = min(self._tail_len - self._tail_pos, samples_requested)
+                self._copy_to_outdata(outdata, 0, self._tail_store[self._tail_pos : self._tail_pos + take])
                 filled += take
-                if take < tail_len:
-                    self.fadeout_tail = self.fadeout_tail[take:]
-                else:
-                    self.fadeout_tail = None
+                self._tail_pos += take
+                if self._tail_pos >= self._tail_len:
+                    self._tail_pos = 0
+                    self._tail_len = 0
 
             # 2. Read from circular buffer
             rem = samples_requested - filled
@@ -253,16 +281,16 @@ class AudioRingBuffer:
 
     def read(self, samples_requested: int) -> np.ndarray:
         """Reads up to samples_requested samples into a newly allocated array.
-        
+
         Guarded against negative or zero requests.
-        Consumes micro-fadeout tail first if available.
+        Consumes the fade tail first if available.
         Updates monotonic playhead tracking.
         """
         if samples_requested <= 0:
             return np.zeros(0, dtype=np.int16)
 
         with self.lock:
-            tail_len = len(self.fadeout_tail) if self.fadeout_tail is not None else 0
+            tail_len = self._tail_len - self._tail_pos
             total_avail = tail_len + self.size
             count = min(samples_requested, total_avail)
             if count == 0:
@@ -271,14 +299,14 @@ class AudioRingBuffer:
             out = np.empty(count, dtype=np.int16)
             filled = 0
 
-            if self.fadeout_tail is not None and tail_len > 0:
+            if tail_len > 0:
                 take_tail = min(tail_len, count)
-                out[:take_tail] = self.fadeout_tail[:take_tail]
+                out[:take_tail] = self._tail_store[self._tail_pos : self._tail_pos + take_tail]
                 filled += take_tail
-                if take_tail < tail_len:
-                    self.fadeout_tail = self.fadeout_tail[take_tail:]
-                else:
-                    self.fadeout_tail = None
+                self._tail_pos += take_tail
+                if self._tail_pos >= self._tail_len:
+                    self._tail_pos = 0
+                    self._tail_len = 0
 
             rem = count - filled
             if rem > 0:
@@ -295,33 +323,20 @@ class AudioRingBuffer:
             self.total_samples_played += filled
             return out
 
-    def _copy_to_outdata(self, outdata: np.ndarray, offset: int, chunk: np.ndarray):
-        """Zero-allocation in-place copy helper for 1D and 2D outdata buffers."""
+    @staticmethod
+    def _copy_to_outdata(outdata: np.ndarray, offset: int, chunk: np.ndarray) -> None:
+        """In-place copy of an int16 chunk into a 1D or 2D output buffer; a 2D buffer gets it on every channel."""
         chunk_len = len(chunk)
         if chunk_len == 0:
             return
         if outdata.ndim == 1:
-            if np.issubdtype(outdata.dtype, np.floating):
-                outdata[offset : offset + chunk_len] = chunk / 32767.0
-            else:
-                outdata[offset : offset + chunk_len] = chunk
-        elif outdata.ndim == 2:
-            if outdata.shape[1] == 1:
-                if np.issubdtype(outdata.dtype, np.floating):
-                    outdata[offset : offset + chunk_len, 0] = chunk / 32767.0
-                else:
-                    outdata[offset : offset + chunk_len, 0] = chunk
-            else:
-                if np.issubdtype(outdata.dtype, np.floating):
-                    outdata[offset : offset + chunk_len, :] = (chunk / 32767.0)[:, np.newaxis]
-                else:
-                    outdata[offset : offset + chunk_len, :] = chunk[:, np.newaxis]
+            outdata[offset : offset + chunk_len] = chunk
+        elif outdata.shape[1] == 1:
+            outdata[offset : offset + chunk_len, 0] = chunk
+        else:
+            outdata[offset : offset + chunk_len, :] = chunk[:, np.newaxis]
 
-    def _zero_pad_outdata(self, outdata: np.ndarray, start_idx: int):
-        """Zero-allocation in-place silence-pad helper for underrun deficits."""
-        if start_idx >= outdata.shape[0]:
-            return
-        if outdata.ndim == 1:
-            outdata[start_idx:] = 0
-        elif outdata.ndim == 2:
-            outdata[start_idx:, :] = 0
+    @staticmethod
+    def _zero_pad_outdata(outdata: np.ndarray, start_idx: int) -> None:
+        """In-place silence-pad of the part of an output buffer the queue could not fill."""
+        outdata[start_idx:] = 0

@@ -166,12 +166,12 @@ def test_micro_fadeout_chunked_reads_and_multichannel_shapes() -> None:
     rb.write(np.full(1000, 8000, dtype=np.int16))
     rb.drain(fade_ms=2.0)  # 48 samples
 
-    # Chunk 1: Read 15 samples into 1D float32
-    buf1 = np.zeros(15, dtype=np.float32)
+    # Chunk 1: Read 15 samples into 1D int16
+    buf1 = np.zeros(15, dtype=np.int16)
     n1 = rb.read_into(buf1)
     assert n1 == 15
     assert len(rb.fadeout_tail) == 33
-    assert buf1[0] == pytest.approx(8000.0 / 32767.0, rel=1e-3)
+    assert buf1[0] == 8000
 
     # Chunk 2: Read 15 samples into 2D stereo int16 (15, 2)
     buf2 = np.zeros((15, 2), dtype=np.int16)
