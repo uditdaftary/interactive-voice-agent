@@ -542,3 +542,28 @@ def test_a_stale_write_returns_zero_and_queues_nothing():
     buf.drain()
     assert buf.write(np.ones(10, dtype=np.int16), generation=stale) == 0
     assert buf.available_read() == 0
+
+
+def test_positions_count_queued_samples_and_ignore_padding_and_the_fade_tail():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    assert (buf.read_position, buf.write_position) == (0, 0)
+
+    buf.write(np.full(300, 7000, dtype=np.int16))
+    assert (buf.read_position, buf.write_position) == (0, 300)
+
+    out = np.empty(100, dtype=np.int16)
+    buf.read_into(out)
+    assert (buf.read_position, buf.write_position) == (100, 300)
+
+    buf.read(50)
+    assert (buf.read_position, buf.write_position) == (150, 300)
+
+    buf.drain()  # the 150 dropped samples are not read, and write_position closes up to read_position
+    assert (buf.read_position, buf.write_position) == (150, 150)
+    buf.read_into(out)  # the fade tail and the silence after it are not queued samples
+    assert buf.read_position == 150
+
+    buf.write(np.full(10, 1, dtype=np.int16))
+    assert buf.write_position == 160
+    buf.read_into(out)  # 10 samples and 90 of padding
+    assert buf.read_position == 160

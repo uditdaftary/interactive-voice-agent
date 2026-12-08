@@ -34,6 +34,7 @@ class AudioRingBuffer:
         self.size = 0
         self.generation = 0
         self.total_samples_played = 0
+        self.total_samples_read = 0
         self.lock = threading.Lock()
 
         # The fade tail lives in fixed storage; [_tail_pos, _tail_len) is what is still unplayed.
@@ -63,6 +64,22 @@ class AudioRingBuffer:
         """Number of narrative audio samples currently queued in the ring buffer."""
         with self.lock:
             return self.size
+
+    @property
+    def read_position(self) -> int:
+        """Queued samples consumed so far, in samples. Padding and the fade tail are not counted."""
+        with self.lock:
+            return self.total_samples_read
+
+    @property
+    def write_position(self) -> int:
+        """Where the next queued sample will sit on the read_position scale.
+
+        A drain drops what was queued without reading it, so afterwards write_position equals
+        read_position: positions taken after a drain are not shifted by the dropped audio.
+        """
+        with self.lock:
+            return self.total_samples_read + self.size
 
     @property
     def playhead_seconds(self) -> float:
@@ -272,6 +289,7 @@ class AudioRingBuffer:
 
                 self.read_pos = (self.read_pos + count) % self.capacity
                 self.size -= count
+                self.total_samples_read += count
                 filled += count
 
             # 3. Silence-pad any buffer underrun deficit
@@ -322,6 +340,7 @@ class AudioRingBuffer:
 
                 self.read_pos = (self.read_pos + rem) % self.capacity
                 self.size -= rem
+                self.total_samples_read += rem
                 filled += rem
 
             self.total_samples_played += filled
