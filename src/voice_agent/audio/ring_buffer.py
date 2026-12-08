@@ -92,6 +92,10 @@ class AudioRingBuffer:
         - Scales normalized floats in [-1.0, 1.0] by 32767.0 and clips.
         - Clips integer inputs to [-32768, 32767].
         - Rejects stale writes where generation != self.generation.
+
+        Returns the number of samples queued. That is fewer than the input when the buffer fills
+        (the leading samples are queued, the rest are not) and 0 when the generation is stale or
+        the buffer is full. The caller owns the remainder: wait for space and write it, or drop it.
         """
         if data is None:
             return 0

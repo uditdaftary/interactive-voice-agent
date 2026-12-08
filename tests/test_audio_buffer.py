@@ -521,3 +521,24 @@ def test_read_into_refuses_a_buffer_that_is_not_int16():
     buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
     with pytest.raises(TypeError):
         buf.read_into(np.zeros(10, dtype=np.float32))
+
+
+def test_a_write_that_does_not_fit_queues_the_front_and_returns_the_count():
+    buf = AudioRingBuffer(capacity_samples=100, sample_rate=24000)
+    data = np.arange(1, 151, dtype=np.int16)
+
+    assert buf.write(data) == 100
+    assert buf.available_write == 0
+    assert buf.write(data[100:]) == 0  # full: nothing is queued, and the caller is told
+    assert np.array_equal(buf.read(100), data[:100])
+
+    assert buf.write(data[100:]) == 50  # the caller retries the remainder once there is room
+    assert np.array_equal(buf.read(50), data[100:])
+
+
+def test_a_stale_write_returns_zero_and_queues_nothing():
+    buf = AudioRingBuffer(capacity_samples=100, sample_rate=24000)
+    stale = buf.generation
+    buf.drain()
+    assert buf.write(np.ones(10, dtype=np.int16), generation=stale) == 0
+    assert buf.available_read() == 0
