@@ -225,6 +225,17 @@ class AudioRingBuffer:
             self.size = 0
             return dropped
 
+    def clear(self) -> None:
+        """Empty the queue and the fade tail at once, with no fade: for a stream that was closed, where nothing queued
+        before the close may play after a reopen. Increments the generation, like a drain."""
+        with self.lock:
+            self.generation += 1
+            self._tail_pos = 0
+            self._tail_len = 0
+            self.read_pos = 0
+            self.write_pos = 0
+            self.size = 0
+
     def _start_fade(self, fade_samples: int) -> None:
         """Fill the fade-tail storage from the read position. Caller holds the lock; allocates no storage."""
         tail = self._tail_store[:fade_samples]

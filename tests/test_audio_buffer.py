@@ -567,3 +567,18 @@ def test_positions_count_queued_samples_and_ignore_padding_and_the_fade_tail():
     assert buf.write_position == 160
     buf.read_into(out)  # 10 samples and 90 of padding
     assert buf.read_position == 160
+
+
+def test_clear_drops_the_queue_and_the_fade_tail_and_retires_the_generation():
+    buf = AudioRingBuffer(capacity_samples=1000, sample_rate=24000)
+    buf.write(np.full(300, 6000, dtype=np.int16))
+    buf.drain()  # leaves a fade tail unplayed
+    buf.write(np.full(100, 6000, dtype=np.int16), generation=buf.generation)
+    stale = buf.generation
+
+    buf.clear()
+
+    assert buf.available_read() == 0 and buf.fadeout_tail is None and not buf.is_actively_playing()
+    assert buf.write(np.ones(10, dtype=np.int16), generation=stale) == 0
+    out = np.full(100, -1, dtype=np.int16)
+    assert buf.read_into(out) == 0 and np.all(out == 0)
