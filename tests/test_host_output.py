@@ -383,11 +383,51 @@ async def test_closing_the_stream_ourselves_is_not_a_loss() -> None:
     output, driver, lost = await opened()
     stream = driver.stream
 
-    await output.close()
-    stream.lose()  # PortAudio reports the stream finished as it stops
+    await output.close()  # the fake, like PortAudio, reports the stream finished as it stops
     await settle()
 
-    assert lost == []
+    assert stream.finished_reports == 1 and lost == []
+
+
+async def test_a_stream_reopened_after_a_loss_plays_and_a_second_loss_is_reported() -> None:
+    driver = FakeOutputDriver()
+    output, _, first = await opened(driver)
+    driver.stream.lose()
+    await settle()
+    assert first == ["the output stream stopped"]
+    await output.close()
+    assert await output.play(ramp(100)) is None  # closed: nothing is queued for a stream that is gone
+
+    second: list[str] = []
+    await output.open(second.append)
+    clip = ramp(3 * BLOCK)
+    queued = await output.play(clip)
+    assert queued is not None and len(driver.streams) == 2
+    played = driver.stream.pull(3 * BLOCK)
+    assert np.array_equal(played, clip)
+    await settle()
+    assert queued.done.result() is True
+
+    driver.stream.lose()  # a second pull-out
+    await settle()
+
+    assert second == ["the output stream stopped"] and first == ["the output stream stopped"]
+
+
+async def test_a_finished_report_from_a_stream_closed_earlier_does_not_make_the_reopened_one_lost() -> None:
+    driver = FakeOutputDriver()
+    output, _, _ = await opened(driver)
+    old = driver.stream
+    await output.close()
+    second: list[str] = []
+    await output.open(second.append)
+
+    old.finished_callback()  # PortAudio's thread, late with the old stream's report
+    await settle()
+
+    assert second == []
+    queued = await output.play(ramp(BLOCK))
+    assert queued is not None and np.array_equal(driver.stream.pull(BLOCK), ramp(BLOCK))
 
 
 async def test_what_was_queued_before_a_close_does_not_play_after_a_reopen() -> None:

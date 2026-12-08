@@ -471,12 +471,17 @@ class FakeOutputStream:
         self.finished_callback = kwargs.get("finished_callback")
         self.latency = latency
         self.started = self.stopped = self.closed = False
+        self.finished_reports = 0
         self.heard: list[np.ndarray] = []
 
     def start(self) -> None:
         self.started = True
 
     def stop(self) -> None:
+        # PortAudio reports a stream finished whenever it becomes inactive, a stop we asked for included, and once only.
+        # The report comes from the thread that stopped it (here, the caller's), which is how the output sees it.
+        if self.started and not self.stopped and self.finished_reports == 0:
+            self.lose()
         self.stopped = True
 
     def close(self) -> None:
@@ -490,6 +495,7 @@ class FakeOutputStream:
         return samples
 
     def lose(self) -> None:
+        self.finished_reports += 1
         if self.finished_callback is not None:
             self.finished_callback()
 

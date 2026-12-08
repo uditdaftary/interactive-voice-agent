@@ -81,6 +81,7 @@ class HostAudioOutput:
         self._on_lost: Callable[[str], None] = lambda detail: None
         self._closing = False
         self._lost = False  # the stream stopped by itself: nothing more can be played through it
+        self._opens = 0  # which opening a stream's "finished" report belongs to: a late one from a closed stream is ignored
         self._latency_s = 0.0
 
         # What the stream's thread reads to decide whether to wake the loop. Plain values, written on the loop only.
@@ -117,7 +118,8 @@ class HostAudioOutput:
         self._on_lost = on_lost
         self._closing = False
         self._lost = False
-        self._stream = await asyncio.to_thread(self._start_stream)
+        self._opens += 1
+        self._stream = await asyncio.to_thread(self._start_stream, self._opens)
         try:
             self._latency_s = max(0.0, float(getattr(self._stream, "latency", 0.0)))
         except (TypeError, ValueError):
@@ -125,14 +127,14 @@ class HostAudioOutput:
             self._latency_s = 0.0
         logger.info("Host audio output open: %d Hz, device latency %.0f ms", OUTPUT_SAMPLE_RATE, self._latency_s * 1000.0)
 
-    def _start_stream(self) -> Any:
+    def _start_stream(self, opening: int) -> Any:
         factory = self._stream_factory or _sounddevice_output_stream
         stream = factory(
             samplerate=OUTPUT_SAMPLE_RATE,
             channels=1,
             dtype="int16",
             callback=self._callback,
-            finished_callback=self._finished,
+            finished_callback=lambda: self._finished(opening),
         )
         try:
             stream.start()
@@ -177,10 +179,10 @@ class HostAudioOutput:
             self._wake_pending = True
             loop.call_soon_threadsafe(self._on_progress)
 
-    def _finished(self) -> None:
+    def _finished(self, opening: int) -> None:
         loop = self._loop
-        if loop is not None and not self._closing:
-            loop.call_soon_threadsafe(self._on_stream_stopped)
+        if loop is not None and not self._closing and opening == self._opens:
+            loop.call_soon_threadsafe(self._on_stream_stopped, opening)
 
     # ------------------------------------------------------------------------------------------------------------
     # The event loop
@@ -192,8 +194,8 @@ class HostAudioOutput:
         self._space.set()
         self._release_watchers()
 
-    def _on_stream_stopped(self) -> None:
-        if self._closing or self._stream is None:
+    def _on_stream_stopped(self, opening: int) -> None:
+        if self._closing or self._stream is None or opening != self._opens:
             return
         logger.warning("The host audio output stream stopped by itself")
         self._lost = True
