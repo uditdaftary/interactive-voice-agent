@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
+from voice_agent.audio.host_output import OUTPUT_SAMPLE_RATE
 from voice_agent.builtin.server import BuiltinServer
 from voice_agent.document.bm25 import BM25Index
 from voice_agent.cursor.tracker import CursorPosition, CursorTracker
@@ -186,6 +187,7 @@ class NarrationEngine:
         session.followup_window_s = self.settings.followup_window_s
         session.add_listener(self._on_state_change)
         self.manager.add_owner_listener(self._on_owner_change)
+        self.manager.add_output_listener(self._on_audio_output_change)
         self.manager.set_status_provider(self.statuses)
 
     # --- statuses reported to the HUD ------------------------------------------------------------------------------
@@ -370,6 +372,8 @@ class NarrationEngine:
 
     def _on_owner_change(self) -> None:
         """The audio goes to a different tab now. What the old one was playing is stopped either way."""
+        if self.manager.audio_output == "host":
+            return  # the speakers are not the old owner's: nothing they are playing has to start over
         state = self.manager.state
         if state == "NARRATING":
             # The new owner has not heard the sentence that is playing: it starts again for them.
@@ -382,6 +386,13 @@ class NarrationEngine:
         elif state == "REPLYING":
             # The clip being waited for went to the old owner: the wait ends and the turn goes on.
             self.manager.stop_audio()
+
+    def _on_audio_output_change(self) -> None:
+        """The voice comes out of somewhere else now, and what was playing has been stopped. Narration was waiting on a
+        clip that is gone, so its loop is replaced and starts again from the cursor, through the new output."""
+        if self.manager.state == "NARRATING":
+            self.manager.tasks.cancel("narration")
+            asyncio.get_running_loop().call_soon(self._restart_narration)  # outside any task, as in `_on_owner_change`
 
     def _on_state_change(self, old: str, new: str, reason: str) -> None:
         """Keep the background tasks in step with the session state."""
@@ -642,16 +653,23 @@ class NarrationEngine:
         to each word at the start time the clip carries (the silence the browser adds first included), stops at the
         last word, and moves on only when the clip is done, so it is never ahead of what the listener hears. A clip with
         nothing to report is paced by the same times over its estimated length.
+
+        A clip in the host output is followed by the speakers' own playhead instead: each word is shown when the stream
+        has played up to where the word starts in the buffer, and the clip is done when it has played out.
         """
         loop = asyncio.get_running_loop()
         began = loop.time()
         self._playing = clip
         deadline = began + clip.duration_s + self.settings.playback_ack_timeout_s
         done = self.manager.playback.done_future(clip.segment_id) if clip.segment_id is not None else None
+        queued = self.manager.host_clip(clip.segment_id) if clip.segment_id is not None else None
         for offset in range(clip.word_count):
             # Each word, the first included, is shown when its audio starts: after the silence before the clip, and after
             # the clip's own lead-in to its first word.
-            if await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
+            if queued is not None:
+                if not await self.manager.wait_host_position(queued.start + round(clip.word_times[offset] * OUTPUT_SAMPLE_RATE)):
+                    break
+            elif await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
                 break
             await self._show_word(clip.sentence_idx, clip.first_word + offset)
         if done is None:

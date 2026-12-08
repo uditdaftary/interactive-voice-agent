@@ -12,9 +12,11 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from voice_agent.audio.host_output import OUTPUT_SAMPLE_RATE, HostAudioOutput, QueuedClip
 from voice_agent.audio.hub import MAX_ERROR_DETAIL_CHARS
 from voice_agent.orchestrator.state_machine import LISTENING_STATES, SessionState, SessionStateName
 from voice_agent.server.playback import PlaybackTracker
@@ -29,10 +31,10 @@ from voice_agent.server.schemas import (
     VADEventMessage,
 )
 from voice_agent.server.tasks import TaskRegistry
+from voice_agent.tts.decode import ClipDecodeError, decode_clip
 from voice_agent.settings import AUDIO_OUTPUTS, HOST_OUTPUTS, Settings
 
 if TYPE_CHECKING:
-    from voice_agent.audio.host_output import HostAudioOutput
     from voice_agent.audio.hub import AudioHub
 
 logger = logging.getLogger(__name__)
@@ -109,7 +111,10 @@ class ConnectionManager:
         # attached by the app; until then (a bare manager) the browser is the only output there is.
         self._audio_output: str = "browser"
         self._host_output_kind: str = "speakers"
-        self._host: Optional["HostAudioOutput"] = None
+        self._host: Optional[HostAudioOutput] = None
+        # The clips the host output holds, by segment id, and the "connection" that stands for it in the playback tracker.
+        self._host_clips: Dict[int, QueuedClip] = {}
+        self._host_sink = object()
         self._output_switch = asyncio.Lock()
         self._output_listeners: List[Callable[[], None]] = []
         self._cadence: float = 1.0
@@ -360,7 +365,7 @@ class ConnectionManager:
         with self._lock:
             self._host_output_kind = kind
 
-    def attach_host_output(self, output: "HostAudioOutput") -> None:
+    def attach_host_output(self, output: HostAudioOutput) -> None:
         """Make `output` the speakers `audio_output` "host" plays through. It is opened by a switch to "host", not here."""
         self._host = output
 
@@ -523,6 +528,7 @@ class ConnectionManager:
             if self._accumulator is not None:
                 self._accumulator.reset(preserve_pre_roll=True)
         self.playback.drop_all()  # whatever was being waited for was flushed with the audio
+        self._drain_host(current_gen)
 
         detect_to_send_ms = None if onset_stamp is None else round((time.perf_counter() - onset_stamp) * 1000.0, 2)
         if detect_to_send_ms is not None:
@@ -574,8 +580,20 @@ class ConnectionManager:
             self._generation += 1
             generation = self._generation
         self.playback.drop_all()
+        self._drain_host(generation)
         if self.connection_count:
             self._post(lambda: self._send_stop(generation), None, "stop_audio")
+
+    def _drain_host(self, generation: int) -> None:
+        """The host output's half of a stop: one drain, and its numbers are the stop's numbers (a drain that dropped
+        nothing has none, like a browser with nothing playing, which sends no report)."""
+        host = self._host
+        if host is None or self.audio_output != "host":
+            return
+        self._host_clips.clear()
+        report = host.drain()
+        if report.flushed_ms > 0:
+            self.record_playback_stop(generation, round(report.flushed_ms, 3), round(report.stop_latency_ms, 3))
 
     async def _send_stop(self, generation: int) -> None:
         async with self._audio_lock:
@@ -599,11 +617,58 @@ class ConnectionManager:
         `words` says which words of the document the clip speaks and when each starts, so the owner's page can follow
         the audio; a clip that is not part of the document (a reply) has none.
         """
+        if self._plays_on_host():
+            if generation is None:
+                generation = self.generation
+            return await asyncio.shield(self.tasks.spawn(self._send_host_audio(data, gap_s, generation), "audio"))
         if self.owner is None:
             return None
         if generation is None:
             generation = self.generation
         return await asyncio.shield(self.tasks.spawn(self._send_audio(data, gap_s, generation, words), "audio"))
+
+    def _plays_on_host(self) -> bool:
+        return self._host is not None and self.audio_output == "host"
+
+    async def _send_host_audio(self, data: bytes, gap_s: float, generation: int) -> Optional[int]:
+        """`send_audio` for the host output: decode the clip, queue it (waiting for room, never cutting it short) and
+        number it; the segment is done when the speakers have played it. None when audio was stopped or the output
+        changed first, or the clip could not be decoded (it is skipped, with a WARNING, and the caller paces by an
+        estimate). The clip of an old generation never reaches the buffer."""
+        async with self._audio_lock:
+            host = self._host
+            if host is None or generation != self.generation or self.audio_output != "host":
+                return None
+            try:
+                pcm = await asyncio.to_thread(decode_clip, data, OUTPUT_SAMPLE_RATE)
+            except ClipDecodeError as exc:
+                logger.warning("A clip could not be decoded for the host output and is skipped: %s", exc)
+                return None
+            if generation != self.generation or self.audio_output != "host":
+                return None  # audio was stopped, or the output changed, while the clip was being decoded
+            queued = await host.play(pcm, gap_s=gap_s)
+            if queued is None:
+                return None
+            segment_id = self.playback.register(generation, self._host_sink)
+            self._host_clips[segment_id] = queued
+            queued.done.add_done_callback(partial(self._host_clip_played, segment_id, generation))
+            return segment_id
+
+    def _host_clip_played(self, segment_id: int, generation: int, played: "asyncio.Future[bool]") -> None:
+        """The speakers have played a clip out: that is its `playback_done`. A clip a drain dropped is not."""
+        self._host_clips.pop(segment_id, None)
+        if not played.cancelled() and played.result():
+            self.playback.acknowledge(self._host_sink, segment_id, generation)
+
+    def host_clip(self, segment_id: int) -> Optional[QueuedClip]:
+        """Where a clip sits in the host output, for the cursor to follow it. None for a clip that went to the browser,
+        and for one the speakers have already played out."""
+        return self._host_clips.get(segment_id)
+
+    async def wait_host_position(self, position: int) -> bool:
+        """Wait until the speakers have played up to `position` of the host output. False when a stop came first."""
+        host = self._host
+        return False if host is None else await host.watch(position)
 
     async def _send_audio(self, data: bytes, gap_s: float, generation: int, words: Optional[ClipWords]) -> Optional[int]:
         async with self._audio_lock:
