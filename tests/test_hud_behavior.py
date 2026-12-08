@@ -636,3 +636,128 @@ def test_the_cursor_update_that_starts_a_refetch_keeps_its_word() -> None:
         "next": {"idx": 4, "word": 1},
         "unused": 0,
     }
+
+
+# --- the playhead, and what a stop reports ----------------------------------------------------------------------------------
+
+PLAYHEAD_FUNCTIONS = ("wordAtPlayhead", "playheadWord", "describeStop", "planStop", "roundMs", "playbackStoppedMessage")
+
+
+def run_hud_script(functions: tuple[str, ...], body: str) -> Any:
+    """Run `body` in Node with the page's `functions` in scope; it returns what the test reads, as JSON."""
+    script = "\n".join(hud_function_source(name) for name in functions) + f"\nconst result = (() => {{ {body} }})();\nprocess.stdout.write(JSON.stringify(result));"
+    done = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_the_highlight_is_the_word_whose_start_the_playhead_has_passed() -> None:
+    # A clip of sentence 2 that speaks words 6 to 8, started at 10 s on the audio clock, and one reply that is not the document.
+    result = run_hud_script(
+        ("wordAtPlayhead", "playheadWord"),
+        """
+        const speech = { sentenceIdx: 2, firstWord: 6, startTime: 10, duration: 2, wordTimes: [0, 0.5, 1.2] };
+        const reply = { sentenceIdx: null, firstWord: 0, startTime: 20, duration: 2, wordTimes: [] };
+        const at = (now) => playheadWord([speech, reply], now);
+        return { gap: at(9.99), first: at(10), still: at(10.49), second: at(10.5), last: at(11.9), over: at(12), reply: at(20.5) };
+        """,
+    )
+    assert result == {
+        "gap": None,  # the silence before the clip: no word yet
+        "first": {"sentenceIdx": 2, "wordIdx": 6},
+        "still": {"sentenceIdx": 2, "wordIdx": 6},
+        "second": {"sentenceIdx": 2, "wordIdx": 7},  # absolute in the sentence: first_word 6, plus the word of the clip
+        "last": {"sentenceIdx": 2, "wordIdx": 8},
+        "over": None,
+        "reply": None,  # an answer is not words of the document
+    }
+
+
+def test_a_clip_whose_first_word_starts_late_highlights_its_first_word_from_the_start() -> None:
+    result = run_hud_script(
+        ("wordAtPlayhead", "playheadWord"),
+        "return playheadWord([{ sentenceIdx: 0, firstWord: 4, startTime: 1, duration: 3, wordTimes: [0.2, 0.9] }], 1.05);",
+    )
+    assert result == {"sentenceIdx": 0, "wordIdx": 4}
+
+
+def test_a_stop_reports_the_word_under_the_playhead_and_all_the_audio_it_discarded() -> None:
+    result = run_hud_script(
+        PLAYHEAD_FUNCTIONS,
+        """
+        const playing = { segmentId: 7, generation: 1, sentenceIdx: 3, firstWord: 4, startTime: 10, duration: 2, wordTimes: [0, 0.5, 1.2] };
+        const queued = { segmentId: 8, generation: 1, sentenceIdx: 4, firstWord: 0, startTime: 12.35, duration: 3, wordTimes: [0, 1] };
+        const plan = planStop([playing, queued], () => true, 10.75);
+        const stop = { ...plan.discarded, stopLatencyMs: 0.3719 };
+        return { kept: plan.kept.length, stopped: plan.stopped.length, message: playbackStoppedMessage(stop, 5) };
+        """,
+    )
+    assert result == {
+        "kept": 0,
+        "stopped": 2,
+        "message": {
+            "type": "playback_stopped",
+            "generation": 5,
+            "segment_id": 7,
+            "word_idx": 5,  # 0.75 s into the clip is its second word: the sentence's word 4 + 1
+            "flushed_ms": 4250.0,  # 1.25 s of the playing clip that was left, and the queued clip's 3 s
+            "stop_latency_ms": 0.37,
+        },
+    }
+
+
+def test_a_stop_in_the_gap_between_clips_or_with_nothing_playing_reports_nothing() -> None:
+    result = run_hud_script(
+        PLAYHEAD_FUNCTIONS,
+        """
+        const ended = { segmentId: 7, startTime: 10, duration: 2, sentenceIdx: 3, firstWord: 0, wordTimes: [0] };
+        const queued = { segmentId: 8, startTime: 12.35, duration: 3, sentenceIdx: 4, firstWord: 0, wordTimes: [0] };
+        return {
+          gap: planStop([queued], () => true, 12.1).discarded,
+          nothing: planStop([], () => true, 12.1).discarded,
+          onlyEnded: planStop([ended], () => true, 12.1).discarded,
+        };
+        """,
+    )
+    assert result == {"gap": None, "nothing": None, "onlyEnded": None}
+
+
+def test_a_stop_ends_only_the_clips_it_names_and_keeps_the_newer_one() -> None:
+    result = run_hud_script(
+        PLAYHEAD_FUNCTIONS,
+        """
+        const old = { segmentId: 7, generation: 1, startTime: 10, duration: 2, sentenceIdx: 3, firstWord: 0, wordTimes: [0, 1] };
+        const newer = { segmentId: 9, generation: 3, startTime: 12, duration: 2, sentenceIdx: 3, firstWord: 0, wordTimes: [0, 1] };
+        const plan = planStop([old, newer], (clip) => clip.generation < 3, 10.5);
+        return { kept: plan.kept.map((clip) => clip.segmentId), stopped: plan.stopped.map((clip) => clip.segmentId), word: plan.discarded.wordIdx };
+        """,
+    )
+    assert result == {"kept": [9], "stopped": [7], "word": 0}
+
+
+def test_a_clip_that_is_not_the_document_reports_no_word() -> None:
+    result = run_hud_script(
+        PLAYHEAD_FUNCTIONS,
+        "return planStop([{ segmentId: 7, startTime: 10, duration: 2, sentenceIdx: null, firstWord: 0, wordTimes: [] }], () => true, 10.5).discarded;",
+    )
+    assert result == {"segmentId": 7, "wordIdx": None, "flushedMs": 1500.0}
+
+
+def test_the_page_keeps_its_own_word_for_the_sentence_it_plays_and_takes_the_server_for_another() -> None:
+    update = {"type": "cursor_update", "sentence_idx": 3, "word_offset": 9, "sentence_text": "A sentence.", "total_sentences": 8}
+    heard = {"sentenceIdx": 3, "wordIdx": 5}
+    results = call_hud_function(
+        "cursorUpdateWhilePlaying", [[update, heard], [update, {"sentenceIdx": 2, "wordIdx": 5}], [update, None]]
+    )
+    assert "word_offset" not in results[0] and results[0]["sentence_idx"] == 3 and results[0]["sentence_text"] == "A sentence."
+    assert results[1] == update  # the server moved on to another sentence
+    assert results[2] == update  # nothing is playing: the server's cursor is all there is
+
+
+def test_a_number_is_shown_with_its_unit_and_null_is_not_measured() -> None:
+    assert call_hud_function("formatMeasurement", [[None], [0], [3.456], [812.5]]) == ["not measured", "0.00 ms", "3.46 ms", "812.50 ms"]
+
+
+def test_the_flash_tag_says_how_much_was_flushed_when_the_page_knows_and_that_it_stopped_when_it_does_not() -> None:
+    labels = call_hud_function("flushLabel", [[None], [{"flushedMs": 8546.67}], [{"flushedMs": 0}], [{"flushedMs": 290.0}]])
+    assert labels == ["Stopped", "Flushed 8.5 s", "Flushed 0.0 s", "Flushed 0.3 s"]

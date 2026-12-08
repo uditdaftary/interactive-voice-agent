@@ -182,7 +182,7 @@ def test_concurrency_thread_safety_under_rlock() -> None:
             for i in range(50):
                 manager.set_cadence(1.0 + (i % 5) * 0.1)
                 manager.set_voice("lucy-kushinada" if i % 2 else "david-martinez")
-                manager.update_cursor(sentence_idx=i, word_offset=i * 2, latency_ms=0.03)
+                manager.update_cursor(sentence_idx=i, word_offset=i * 2)
                 snapshot = manager.get_state_sync_message()
                 assert snapshot.state == "PAUSED"
         except Exception as exc:
@@ -201,7 +201,7 @@ async def test_barge_in_generation_counts_every_trigger() -> None:
     manager = ConnectionManager()
 
     for i in range(100):
-        event = manager.trigger_barge_in(flushed_samples=i, latency_ms=0.02)
+        event = manager.trigger_barge_in()
         assert event.generation == i + 1
 
     assert manager.generation == 100

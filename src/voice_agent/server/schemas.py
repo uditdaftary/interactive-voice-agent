@@ -30,6 +30,10 @@ from voice_agent.settings import PROVIDER_NAME_PATTERN
 # An identifier shape, not an enumerated set: the voice registry arrives in sprint S4.2.
 VOICE_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,63}$"
 MAX_QUERY_CHARS = 2000
+# What a playback_stopped report may claim: a number of milliseconds a stop could take or discard, and a word of a sentence.
+# A reply is one clip and can run well over a minute, so ten minutes covers every real report; more is invalid.
+MAX_REPORTED_MS = 600_000
+MAX_WORD_IDX = 10_000
 # The HUD's default "builtin" provider sends this placeholder instead of a URL (removed with that provider in S3.1).
 BUILTIN_ENDPOINT = "in-process"
 
@@ -171,6 +175,23 @@ class PlaybackDoneMessage(BaseProtocolMessage):
     generation: Annotated[int, Field(strict=True, ge=0, description="The `generation` that clip was sent with")]
 
 
+class PlaybackStoppedMessage(BaseProtocolMessage):
+    """The owner's browser stopped a clip that was playing, because of a `barge_in` or an `audio_stop`, and says what it
+    measured. Sent once per stop; nothing is sent when nothing was playing."""
+
+    type: Literal["playback_stopped"] = "playback_stopped"
+    generation: Annotated[int, Field(strict=True, ge=0, description="The `generation` of the stop that ended the clip")]
+    segment_id: Annotated[int, Field(strict=True, ge=0, description="The `segment_id` of the clip that was playing")]
+    word_idx: Optional[Annotated[int, Field(strict=True, ge=0, le=MAX_WORD_IDX)]] = Field(
+        default=None,
+        description="The word of the sentence the playhead was on when the clip stopped; null for a clip that is not the document",
+    )
+    flushed_ms: Annotated[float, Field(strict=True, ge=0, le=MAX_REPORTED_MS, description="Queued audio discarded, the playing clip's rest included")]
+    stop_latency_ms: Annotated[
+        float, Field(strict=True, ge=0, le=MAX_REPORTED_MS, description="From the browser receiving the event to its sources being stopped")
+    ]
+
+
 class VoiceEndMessage(BaseProtocolMessage):
     """Client notification that user voice utterance has concluded."""
 
@@ -243,6 +264,7 @@ ClientMessage = Union[
     UpdateLLMConfigMessage,
     VoiceEndMessage,
     PlaybackDoneMessage,
+    PlaybackStoppedMessage,
 ]
 
 
@@ -279,9 +301,23 @@ class StateSyncMessage(BaseProtocolMessage):
         default=0,
         description="Active word index offset within current sentence",
     )
-    latency_ms: Optional[float] = Field(
+    detect_to_send_ms: Optional[float] = Field(
         default=None,
-        description="Latest measured round-trip or drain latency in milliseconds; null when nothing was measured",
+        description=(
+            "The server's last measured time from the chunk that completed a speech onset (the detector's second speech "
+            "frame, by default) being queued to the barge_in event being built, in milliseconds; null until one is measured"
+        ),
+    )
+    stop_latency_ms: Optional[float] = Field(
+        default=None,
+        description=(
+            "The owner's browser's last measured time from receiving a stop to its sources being stopped, in milliseconds; "
+            "null until one is measured"
+        ),
+    )
+    flushed_ms: Optional[float] = Field(
+        default=None,
+        description="The audio the owner's browser last discarded when it stopped, the playing clip's rest included, in milliseconds; null until measured",
     )
     mic_owner: bool = Field(
         default=True,
@@ -339,20 +375,20 @@ class VADEventMessage(BaseProtocolMessage):
 
 
 class BargeInEventMessage(BaseProtocolMessage):
-    """Sub-50ms barge-in interruption event dispatched to client HUD."""
+    """The user cut in: the audio of every older generation is dead."""
 
     type: Literal["barge_in"] = "barge_in"
-    latency_ms: Optional[float] = Field(
-        default=None,
-        description="Measured time to stop the audio, in milliseconds; null when nothing was measured",
-    )
     generation: int = Field(
         ...,
         description="Monotonically incremented generation counter invalidating stale audio",
     )
-    flushed_samples: Optional[int] = Field(
+    detect_to_send_ms: Optional[float] = Field(
         default=None,
-        description="Number of audio samples purged from the playback buffer; null when nothing was measured",
+        description=(
+            "Measured on the server: from the chunk that completed the speech onset (the detector's second speech frame, by "
+            "default) being queued to this event being built, in milliseconds. Null for a barge-in with no onset frame "
+            "(push-to-talk, a typed question)"
+        ),
     )
 
 
@@ -459,6 +495,14 @@ class AudioSegmentMessage(BaseProtocolMessage):
     segment_id: int = Field(..., description="Echoed back in `playback_done` when the clip has finished playing")
     generation: int = Field(..., description="A clip older than the newest `audio_stop` or `barge_in` must not play")
     gap_s: float = Field(default=0.0, description="Silence the browser adds before the clip starts")
+    sentence_idx: Optional[int] = Field(
+        default=None, description="The sentence of the document the clip speaks; null for a clip that is not part of it (a reply)"
+    )
+    first_word: int = Field(default=0, description="The word of that sentence the clip starts at: 0, or a few before a resume point")
+    word_times: List[float] = Field(
+        default_factory=list,
+        description="Start of each word the clip speaks, in seconds from the clip's start: one per word from `first_word` on",
+    )
 
 
 class AudioStopMessage(BaseProtocolMessage):
@@ -595,6 +639,11 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
         if msg_type == "playback_done":
             return PlaybackDoneMessage.model_validate(
                 {"segment_id": payload.get("segment_id"), "generation": payload.get("generation")}
+            )
+
+        if msg_type == "playback_stopped":
+            return PlaybackStoppedMessage.model_validate(
+                {key: payload.get(key) for key in ("generation", "segment_id", "word_idx", "flushed_ms", "stop_latency_ms")}
             )
 
         if msg_type in ("update_config", "set_config", "configure_llm"):

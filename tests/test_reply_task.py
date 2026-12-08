@@ -5,6 +5,7 @@ import asyncio
 import gc
 import json
 import logging
+import time
 import warnings
 from dataclasses import replace
 from typing import Any
@@ -326,20 +327,21 @@ async def test_a_barge_in_drops_a_transcription_that_is_still_pending() -> None:
 
 async def test_announcing_a_barge_in_does_not_change_the_state() -> None:
     manager = ConnectionManager()
-    seen: list[tuple[int | None, float | None]] = []
-    manager.register_barge_in_callback(lambda flushed, latency: seen.append((flushed, latency)))
+    seen: list[float | None] = []
+    manager.register_barge_in_callback(seen.append)
     generation = manager.generation
+    assert manager.get_state_sync_message().detect_to_send_ms is None  # nothing measured yet
 
-    event = manager.announce_barge_in(flushed_samples=5, latency_ms=0.5)  # a caller that did measure
-    unmeasured = manager.announce_barge_in()
+    event = manager.announce_barge_in(onset_stamp=time.perf_counter() - 0.0005)  # an onset queued half a millisecond ago
+    unmeasured = manager.announce_barge_in()  # no onset frame: push-to-talk, a typed question
 
     assert manager.state == "PAUSED"
     assert manager.generation == generation + 2
     assert event.generation == generation + 1
-    assert (event.flushed_samples, event.latency_ms) == (5, 0.5)
-    assert unmeasured.flushed_samples is None and unmeasured.latency_ms is None  # no constant stands in for a measurement
-    assert manager.get_state_sync_message().latency_ms is None
-    assert seen == [(5, 0.5), (None, None)]
+    assert event.detect_to_send_ms is not None and event.detect_to_send_ms >= 0.5
+    assert unmeasured.detect_to_send_ms is None  # no constant stands in for a measurement
+    assert manager.get_state_sync_message().detect_to_send_ms == event.detect_to_send_ms  # the last one measured is kept
+    assert seen == [event.detect_to_send_ms, None]
 
 
 # --- the order the clients see ---------------------------------------------------------------------------------------

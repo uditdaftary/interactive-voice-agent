@@ -23,7 +23,7 @@ from voice_agent.llm.client import (
 )
 from voice_agent.llm.intents import classify_local, greeting_reply
 from voice_agent.llm.prompt import HISTORY_MESSAGES, build_messages
-from voice_agent.server.connection_manager import ConnectionManager, Statuses
+from voice_agent.server.connection_manager import ClipWords, ConnectionManager, Statuses
 from voice_agent.server.schemas import (
     CursorUpdateMessage,
     ErrorMessage,
@@ -32,6 +32,7 @@ from voice_agent.server.schemas import (
 )
 from voice_agent.settings import Settings, load_settings
 from voice_agent.tts.backends import Synthesizer, build_tts
+from voice_agent.tts.word_times import clip_word_times, wav_duration_s
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,8 @@ class _Synthesis:
     sentence_idx: int
     first_word: int  # the sentence's word that the audio starts at: 0, or a few before the stop point on a restart
     word_count: int  # words in the audio
-    duration_s: float  # the estimate: steps the word cursor, and is the length a missing report is waited for beyond
+    duration_s: float  # the clip's length (its WAV header's, else the estimate): the length a missing report is waited for beyond
+    word_times: tuple[float, ...]  # when each word starts, in seconds from the clip's start: one per word, never fewer
     gap_s: float  # the pause the browser adds before this clip when it follows another
     audio: bytes | None  # None: every synthesizer failed, so there is nothing to play or to wait for
 
@@ -83,6 +85,7 @@ class _Clip:
     synthesis: _Synthesis
     segment_id: int | None
     generation: int  # the audio generation it was sent under
+    lead_s: float = 0.0  # the silence the browser adds before the clip, which the cursor waits out too
     played: asyncio.Event = field(default_factory=asyncio.Event, compare=False)  # set once the loop has played it
 
     @property
@@ -100,6 +103,10 @@ class _Clip:
     @property
     def duration_s(self) -> float:
         return self.synthesis.duration_s
+
+    @property
+    def word_times(self) -> tuple[float, ...]:
+        return self.synthesis.word_times
 
     @property
     def gap_s(self) -> float:
@@ -169,6 +176,9 @@ class NarrationEngine:
         self.current_word_idx: int = 0
         self._conversation_history: List[dict] = []
         self._cue_pre_roll = False  # narration is restarting after an interruption: the HUD gets a cue first
+        # The clip the cursor was last paced through and that has not been reported finished: what the owner's browser was
+        # playing when audio stopped, which its playback_stopped report names. Forgotten once used or overtaken.
+        self._playing: Optional[_Clip] = None
 
         # The engine owns turn-taking timing, so it hands the configured waits to the session it drives.
         session = self.manager.session
@@ -416,6 +426,7 @@ class NarrationEngine:
         step to the next sentence and skip one.
         """
         self.manager.tasks.cancel("narration")
+        self._playing = None
         self.current_sentence_idx = sentence_idx
         self.current_word_idx = 0
         self.manager.update_cursor(sentence_idx=sentence_idx, word_offset=0)
@@ -460,6 +471,7 @@ class NarrationEngine:
         self._bm25_index = BM25Index.from_sentences(self.sentences)
         self.document_title = doc.title
         self._conversation_history.clear()
+        self._playing = None
         self.current_sentence_idx = 0
         self.current_word_idx = 0
         self.manager.update_cursor(sentence_idx=0, word_offset=0)
@@ -505,6 +517,24 @@ class NarrationEngine:
 
     # --- narration ------------------------------------------------------------------------------------------------
 
+    def resume_where_heard(self, segment_id: int, word_idx: Optional[int]) -> bool:
+        """The owner's browser says which word of `segment_id` the playhead was on when audio stopped: the next start
+        counts back from there, not from where the server's own pacing had got to. Moves the cursor (told to the tabs
+        with the next state_sync) and returns True only when the clip is the one the cursor was last paced through, is
+        still the sentence the cursor is on, and holds that word. Anything else, a report late enough that narration has
+        moved on included, changes nothing. A report is used once."""
+        clip = self._playing
+        if clip is None or word_idx is None or clip.segment_id != segment_id:
+            logger.debug("Ignoring a playback_stopped for segment %s: it is not the clip that was playing", segment_id)
+            return False
+        if self.current_sentence_idx != clip.sentence_idx or not clip.first_word <= word_idx < clip.first_word + clip.word_count:
+            logger.debug("Ignoring a playback_stopped for word %s of segment %s: the cursor is elsewhere", word_idx, segment_id)
+            return False
+        self._playing = None
+        self.current_word_idx = word_idx
+        self.manager.update_cursor(sentence_idx=clip.sentence_idx, word_offset=word_idx)
+        return True
+
     def _restart_point(self) -> tuple[int, int, str]:
         """Where narration starts: the sentence, its first word, and the text spoken from there.
 
@@ -542,11 +572,16 @@ class NarrationEngine:
         cadence = self.manager.cadence or 1.0
         speech = await self.tts.synthesize(text, voice_id, cadence)
         self.manager.refresh_statuses()
+        words = text.split() or [""]  # one start per word, and at least one: the cursor indexes the list
+        duration_s = self._estimated_duration_s(text, cadence)
+        if speech is not None and speech.mime == "audio/wav":
+            duration_s = wav_duration_s(speech.data) or duration_s
         return _Synthesis(
             sentence_idx=sentence_idx,
             first_word=first_word,
-            word_count=max(1, len(text.split())),
-            duration_s=self._estimated_duration_s(text, cadence),
+            word_count=len(words),
+            duration_s=duration_s,
+            word_times=tuple(clip_word_times(words, speech.word_times if speech is not None else None, duration_s)),
             gap_s=self.settings.inter_sentence_pause_s / cadence,
             audio=speech.data if speech is not None and speech.data else None,
         )
@@ -567,6 +602,7 @@ class NarrationEngine:
         index, first_word, text = start
         first = True
         silent: _Clip | None = None  # the sentence just before this one, if there was nothing to play for it
+        previous: _Clip | None = None  # the clip sent just before this one
         try:
             while True:
                 synthesis = await self._synthesize(index, first_word, text)
@@ -577,15 +613,22 @@ class NarrationEngine:
                     silent = None
                 await room.acquire()
                 segment_id = None
+                gap_s = 0.0 if first else synthesis.gap_s  # what the browser is asked to add
                 if synthesis.audio:
-                    segment_id = await self.manager.send_audio(
-                        synthesis.audio, gap_s=0.0 if first else synthesis.gap_s, generation=generation
-                    )
-                clip = _Clip(synthesis, segment_id, generation)
+                    words = ClipWords(synthesis.sentence_idx, synthesis.first_word, synthesis.word_times)
+                    segment_id = await self.manager.send_audio(synthesis.audio, gap_s=gap_s, generation=generation, words=words)
+                # The browser adds the gap only behind a clip that is still playing (it starts a clip at the later of now and
+                # the end of the one before, plus the gap). A clip sent after the one before was reported played starts at
+                # once, so the cursor does not wait out a silence the listener did not get. Sent just as the previous one is
+                # ending, the browser may add part of the gap: the cursor then runs up to `gap_s` early, never late.
+                behind_a_playing_clip = previous is not None and not previous.played.is_set()
+                lead_s = gap_s if segment_id is not None and behind_a_playing_clip else 0.0
+                clip = _Clip(synthesis, segment_id, generation, lead_s)
                 if segment_id is None:
                     room.release()  # nothing is out, so this sentence holds no slot
                     silent = clip
                 clips.put_nowait(clip)
+                previous = clip
                 first = False
                 index = (index + 1) % len(self.sentences)
                 first_word, text = 0, self.sentences[index]
@@ -596,27 +639,41 @@ class NarrationEngine:
         """Step the word cursor through the clip that is playing, and wait for the browser to say it has finished.
 
         Returns "played", "stalled" (the report never came) or "stopped" (audio was stopped under it). The cursor goes
-        word by word at the estimated rate, stops at the last word, and moves on only when the clip is done, so it is
-        never ahead of what the listener hears. A clip with nothing to report is paced by the estimate alone.
+        to each word at the start time the clip carries (the silence the browser adds first included), stops at the
+        last word, and moves on only when the clip is done, so it is never ahead of what the listener hears. A clip with
+        nothing to report is paced by the same times over its estimated length.
         """
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + clip.duration_s + self.settings.playback_ack_timeout_s
+        began = loop.time()
+        self._playing = clip
+        deadline = began + clip.duration_s + self.settings.playback_ack_timeout_s
         done = self.manager.playback.done_future(clip.segment_id) if clip.segment_id is not None else None
-        step_s = clip.duration_s / clip.word_count
         for offset in range(clip.word_count):
+            # Each word, the first included, is shown when its audio starts: after the silence before the clip, and after
+            # the clip's own lead-in to its first word.
+            if await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
+                break
             await self._show_word(clip.sentence_idx, clip.first_word + offset)
-            if done is None:
-                await asyncio.sleep(step_s)
-            else:
-                await asyncio.wait({done}, timeout=step_s)
-                if done.done():
-                    break
+        if done is None:
+            await self._wait_until(began + clip.duration_s, None)
         if clip.segment_id is None:
             await asyncio.sleep(clip.gap_s)  # no browser to add the pause between sentences
             return "played"
         if await self.manager.playback.wait_done(clip.segment_id, max(0.0, deadline - loop.time())):
+            self._playing = None
             return "played"
         return "stopped" if self.manager.generation != clip.generation else "stalled"
+
+    @staticmethod
+    async def _wait_until(moment: float, done: "asyncio.Future[bool] | None") -> bool:
+        """Wait until the loop's clock reaches `moment`, or until `done` resolves. True when it resolved. Always yields
+        once, so a cancel is delivered even when the moment has passed."""
+        delay = max(0.0, moment - asyncio.get_running_loop().time())
+        if done is None:
+            await asyncio.sleep(delay)
+            return False
+        await asyncio.wait({done}, timeout=delay)
+        return done.done()
 
     async def _narration_loop(self) -> None:
         """Narrate, one sentence ahead of the listener and no more.
@@ -628,6 +685,7 @@ class NarrationEngine:
         """
         generation = self.manager.generation  # before the first await: this loop belongs to the audio that follows the last stop
         feeder: asyncio.Task[None] | None = None
+        self._playing = None  # a report about the stop that ended the last loop is too late: this one starts from the cursor now
         try:
             start = self._restart_point()
             if self._cue_pre_roll:

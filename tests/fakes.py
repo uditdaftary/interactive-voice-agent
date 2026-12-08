@@ -381,6 +381,23 @@ class PlayerSocket(RecordingSocket):
         }
         await handle_client_text_message(json.dumps(report), self, self.manager)
 
+    async def report_stop(self, clip: PlayedClip, *, engine: Any = None, **fields: Any) -> None:
+        """Report that `clip` was playing when audio stopped, the way the browser's `playback_stopped` goes through the real
+        handler: for the generation in force now, at word 10, with 812.5 ms flushed and a 0.4 ms stop. `fields` change what
+        is reported, to send a report that is wrong."""
+        from voice_agent.server.websocket import handle_client_text_message
+
+        report = {
+            "type": "playback_stopped",
+            "generation": self.manager.generation,
+            "segment_id": clip.segment_id,
+            "word_idx": 10,
+            "flushed_ms": 812.5,
+            "stop_latency_ms": 0.4,
+            **fields,
+        }
+        await handle_client_text_message(json.dumps(report), self, self.manager, engine)
+
     async def wait_for_clips(self, count: int, timeout_s: float = 5.0) -> None:
         await self.wait_until(lambda: len(self.clips) >= count, timeout_s)
 

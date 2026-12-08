@@ -24,6 +24,16 @@ REMOVED = [
     "localhost:8000",
     # Numbers the page made up: a timing added in the browser, and levels drawn from a formula.
     "0.04",
+    "showLatency",  # one number for latency whatever measured it: each of the three now says what it measures and where
+    "header-latency",
+    "diag-latency",
+    "TRUNCATION LATENCY",
+    # Fixed text in the strip of measured numbers, true of no one path: the microphone is 16 kHz, a WAV clip has its own
+    # rate, the page decodes at the device's. Everything left in the strip is measured or reported by the server.
+    "24,000 Hz",
+    "30.0 ms",
+    "AUDIO SAMPLE RATE",
+    "VAD EVALUATION HOP",
     "generateSimulatedFFTBins",
     "-14.2 dB",
     # Claims the page made about the model and the machine, true or not: the server says which provider it uses.
@@ -246,3 +256,57 @@ def test_the_question_panel_label_is_never_given_a_state_the_page_made_up() -> N
     # The label follows a prompt_envelope, so a question shown before one arrives must not claim a state.
     calls = re.findall(r"(?<!function )showEnvelopeState\(([^)]*)\)", HUD_SOURCE)
     assert sorted(calls) == ["msg.state", "null", "null"]
+
+
+MEASURED_NUMBERS = [
+    ("measure-stop-latency", "Stop latency (browser)"),
+    ("measure-flushed", "Flushed audio (browser)"),
+    ("measure-detect-to-send", "Detect to send (server)"),
+]
+
+
+@pytest.mark.parametrize(("element", "label"), MEASURED_NUMBERS)
+def test_each_measured_number_says_what_it_is_and_where_it_was_measured_and_starts_as_not_measured(element: str, label: str) -> None:
+    assert f'<span class="label">{label}</span>' in HUD_SOURCE
+    assert f'<span class="val num" id="{element}">not measured</span>' in HUD_SOURCE
+    assert f"document.getElementById('{element}').textContent = formatMeasurement(" in HUD_SOURCE  # text, never markup
+
+
+def test_every_state_sync_sets_all_three_numbers_so_every_tab_shows_the_same() -> None:
+    assert "showMeasurements(msg);" in HUD_SOURCE
+    for field in ("stop_latency_ms", "flushed_ms", "detect_to_send_ms"):
+        assert f"formatMeasurement(sync.{field})" in HUD_SOURCE
+
+
+def test_the_page_follows_its_own_playhead_and_reports_where_it_stopped() -> None:
+    follow = HUD_SOURCE[HUD_SOURCE.index("followPlayhead() {") : HUD_SOURCE.index("handleJsonMessage(msg) {")]
+    assert "this.audioContext.currentTime" in follow and "requestAnimationFrame(follow)" in follow
+    stop = HUD_SOURCE[HUD_SOURCE.index("stopAudioBefore(generation) {") : HUD_SOURCE.index("setMicOwner(isOwner) {")]
+    assert "playbackStoppedMessage(" in stop
+    assert "type: 'playback_stopped'" in HUD_SOURCE
+    assert "cursor_report" not in HUD_SOURCE  # there is no cursor stream from the page: the report is sent once per stop
+
+
+def test_the_stop_latency_is_measured_with_the_browsers_own_clock_from_the_event_to_the_sources_stopping() -> None:
+    stop_clips = HUD_SOURCE[HUD_SOURCE.index("stopClips(shouldStop, receivedAt) {") : HUD_SOURCE.index("stopAllAudio(receivedAt = performance.now()) {")]
+    assert stop_clips.index("clip.src.stop()") < stop_clips.index("const stoppedAt = performance.now()")
+    assert "stopLatencyMs: stoppedAt - receivedAt" in stop_clips
+    assert "this.receivedAt = performance.now();" in HUD_SOURCE  # taken when the message arrives, before it is parsed
+    assert "this.stopAllAudio(this.receivedAt);" in HUD_SOURCE  # a pause the server announced is timed from its arrival
+
+
+def test_the_diagnostics_strip_holds_only_measured_or_server_reported_values_in_sentence_case() -> None:
+    strip = HUD_SOURCE[HUD_SOURCE.index('<section class="diagnostics-strip">') : HUD_SOURCE.index("</section>", HUD_SOURCE.index('<section class="diagnostics-strip">'))]
+    labels = re.findall(r'<span class="label">([^<]*)</span>', strip)
+    assert labels == ["Stop latency (browser)", "Flushed audio (browser)", "Detect to send (server)", "Active LLM engine"]
+    # Each value starts as "not measured" or "not reported" and is set from what the server sent.
+    assert re.findall(r'<span class="val num" id="[a-z-]+">([^<]*)</span>', strip) == ["not measured"] * 3 + ["not reported"]
+    assert strip.count('class="diag-cell"') == 4
+
+
+def test_the_flash_tag_is_in_sentence_case_and_says_what_the_page_flushed() -> None:
+    assert HUD_SOURCE.replace("FLUSHED", "").count("FLUSH") == 0  # the old tag; STATE_PILLS' FLUSHED is another label
+    tag = HUD_SOURCE[HUD_SOURCE.index('id="bargein-flash-tag"') :][:200]
+    assert "Stopped" in tag
+    assert "flashTag.innerText = flushLabel(stop);" in HUD_SOURCE  # a barge_in event
+    assert "flashTag.innerText = flushLabel(wsClient.pendingStop === null ? null : wsClient.pendingStop.stop);" in HUD_SOURCE  # a Speak press

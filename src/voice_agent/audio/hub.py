@@ -130,6 +130,7 @@ class _Chunk:
     epoch: int
     data: Union[bytes, np.ndarray]
     sample_rate: int
+    stamp: float  # `time.perf_counter()` when it was put on the queue: where a barge-in's `detect_to_send_ms` starts
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,7 @@ class AudioHub:
         # Chunks put before this epoch started are dropped by the consumer: a source switch or a new owner ends them.
         self._epoch = 0
         self._fifo = np.empty(0, dtype=np.float32)  # audio not yet a whole frame
+        self._stamp = 0.0  # of the chunk being taken: every frame it completes starts from it
         self._speaking = False  # the detector's last decision, to see a start of speech as an edge
         self._last_vad_event = float("-inf")
         self.dropped = 0  # chunks the bound pushed out, in total
@@ -222,7 +224,7 @@ class AudioHub:
         """A chunk of the owner's microphone, as the browser sent it: 16-bit little-endian PCM. Dropped unless the
         browser is the source being heard."""
         if self._accepting == "browser":
-            self._put(_Chunk(self._epoch, data, sample_rate))
+            self._put(_Chunk(self._epoch, data, sample_rate, time.perf_counter()))
 
     def _put_host(self, serial: int, block: np.ndarray, status: Any) -> None:
         """A block from the host stream numbered `serial`, arriving on the loop by `call_soon_threadsafe`."""
@@ -230,7 +232,7 @@ class AudioHub:
             return  # from a stream that has been closed, or from before the switch finished
         if status and self._host_status_log.ready(self._clock()):
             logger.warning("The host microphone reported %s; logged once a minute.", status)
-        self._put(_Chunk(self._epoch, block, VAD_SAMPLE_RATE))
+        self._put(_Chunk(self._epoch, block, VAD_SAMPLE_RATE, time.perf_counter()))
 
     def run_in_order(self, action: Callable[[], None]) -> None:
         """Run `action` on the consumer after every chunk put before this call. A turn's start and end go through
@@ -352,6 +354,7 @@ class AudioHub:
     on_owner_change = new_epoch
 
     def _take_chunk(self, chunk: _Chunk) -> None:
+        self._stamp = chunk.stamp
         samples = normalize_audio(chunk.data)
         if chunk.sample_rate != VAD_SAMPLE_RATE:
             samples = resample_audio(samples, chunk.sample_rate, VAD_SAMPLE_RATE)
@@ -387,8 +390,9 @@ class AudioHub:
         started_speaking = is_speech and not self._speaking
         self._speaking = is_speech
         if started_speaking and hands_free and session.state in ("NARRATING", "REPLYING"):
-            # The user started speaking over the agent. Runs here, on the loop, so it cannot race the replies.
-            manager.trigger_barge_in()
+            # The user started speaking over the agent. Runs here, on the loop, so it cannot race the replies. The frame
+            # that completed the onset came in with the chunk stamped `_stamp`: the barge-in measures from there.
+            manager.trigger_barge_in(onset_stamp=self._stamp)
 
         pcm = to_pcm16(frame)
         accumulator = manager.accumulator

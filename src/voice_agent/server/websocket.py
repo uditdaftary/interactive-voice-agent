@@ -21,6 +21,7 @@ from voice_agent.server.schemas import (
     MAX_QUERY_CHARS,
     PlaybackControlMessage,
     PlaybackDoneMessage,
+    PlaybackStoppedMessage,
     QueryInterruptionMessage,
     SelectVoiceMessage,
     SetCadenceMessage,
@@ -280,6 +281,16 @@ async def handle_client_text_message(
         # Only the owner is sent audio, so only the owner can have finished playing it.
         if _owns_microphone(manager, websocket, "playback_done"):
             manager.playback.acknowledge(websocket, msg.segment_id, msg.generation)
+
+    elif isinstance(msg, PlaybackStoppedMessage):
+        # Only the owner was playing anything, so only the owner can say where it stopped. A report for a stop that a newer
+        # one replaced is dropped whole: its numbers and its word are about audio that no longer matters.
+        if _owns_microphone(manager, websocket, "playback_stopped") and manager.record_playback_stop(
+            msg.generation, msg.flushed_ms, msg.stop_latency_ms
+        ):
+            if engine is not None:
+                engine.resume_where_heard(msg.segment_id, msg.word_idx)
+            await manager.broadcast_state()
 
     elif isinstance(msg, VoiceEndMessage):
         if not _owns_microphone(manager, websocket, "voice_end"):

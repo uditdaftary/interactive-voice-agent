@@ -3,8 +3,10 @@ sentence starts again a few words before the stop point (D7, N16)."""
 
 import asyncio
 import dataclasses
+import io
 import json
 import logging
+import wave
 from collections.abc import Callable
 from typing import Any
 
@@ -14,6 +16,8 @@ from fakes import FailingTts, FakeLLM, FakeSearch, FakeTts, PlayerSocket, wait_f
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.server.narration import NarrationEngine
 from voice_agent.settings import Settings
+from voice_agent.tts.backends import SpeechAudio
+from voice_agent.tts.word_times import word_start_times
 
 WORDS = 15
 
@@ -43,6 +47,31 @@ class GateTts(FakeTts):
             self.reached.set()
             await self.release.wait()
         return await super().__call__(text, voice_id, cadence)
+
+
+class TimedTts(FakeTts):
+    """A synthesizer that returns what a real one does: a format, and word boundaries when it has them. `boundaries` is
+    called with the text spoken and returns the starts, or None."""
+
+    def __init__(self, mime: str, audio: bytes, boundaries: Callable[[str], list[float] | None] = lambda text: None) -> None:
+        super().__init__()
+        self.mime = mime
+        self.audio = audio
+        self.boundaries = boundaries
+
+    async def synthesize(self, text: str, voice_id: str, cadence: float) -> SpeechAudio:
+        self.calls.append((text, voice_id, cadence))
+        return SpeechAudio(self.audio, self.mime, self.boundaries(text))
+
+
+def wav_of(seconds: float, rate: int = 8000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(rate)
+        clip.writeframes(b"\x00\x00" * int(seconds * rate))
+    return buffer.getvalue()
 
 
 class SelectiveTts(FakeTts):
@@ -103,6 +132,305 @@ async def settle() -> None:
 
 def cursor(socket: PlayerSocket) -> list[tuple[int, int]]:
     return [(m["sentence_idx"], m["word_offset"]) for m in socket.messages("cursor_update")]
+
+
+# --- word times on the wire, and the cursor paced by them ----------------------------------------------------------------
+
+# A reading rate that makes the estimate a real length: 15 words at 2.5 a second take 6 s.
+REAL_RATE = dataclasses.replace(Settings.fast(), words_per_s=2.5, min_sentence_s=0.0)
+
+
+async def first_announcement(tts: Any, settings: Settings | None = None) -> tuple[dict[str, Any], NarrationEngine]:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=tts, settings=settings)
+    engine.start_narration()
+    await listener.wait_for_clips(1)
+    announcement = listener.messages("audio_segment")[0]
+    await manager.tasks.cancel_all()
+    return announcement, engine
+
+
+async def test_edge_boundaries_with_one_start_per_word_are_sent_unchanged() -> None:
+    boundaries = [0.1 * index for index in range(WORDS)]
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: boundaries)
+
+    announcement, _ = await first_announcement(tts, REAL_RATE)
+
+    assert announcement["word_times"] == boundaries
+    assert (announcement["sentence_idx"], announcement["first_word"]) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "boundaries",
+    [pytest.param(lambda text: [0.0, 0.5, 1.0], id="the engine split the words differently"), pytest.param(lambda text: None, id="none reported")],
+)
+async def test_other_boundaries_and_other_backends_get_the_estimate_over_the_estimated_length(
+    boundaries: Callable[[str], list[float] | None],
+) -> None:
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, boundaries)
+
+    announcement, _ = await first_announcement(tts, REAL_RATE)
+
+    assert announcement["word_times"] == word_start_times(BOOK[0].split(), WORDS / 2.5)
+    assert len(announcement["word_times"]) == WORDS  # one for every word, so the page cannot index past the end
+
+
+async def test_a_wav_clip_is_estimated_over_the_length_its_header_gives() -> None:
+    tts = TimedTts("audio/wav", wav_of(2.0))
+
+    announcement, _ = await first_announcement(tts, REAL_RATE)
+
+    assert announcement["word_times"] == pytest.approx(word_start_times(BOOK[0].split(), 2.0))
+    assert announcement["word_times"][-1] < 2.0
+
+
+async def test_a_resumed_sentence_sends_times_only_for_the_words_it_speaks() -> None:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, settings=REAL_RATE)
+    engine.current_sentence_idx, engine.current_word_idx = 0, 10  # it stopped at word 10: the restart is a few words back
+
+    engine.start_narration()
+    await listener.wait_for_clips(1)
+    announcement = listener.messages("audio_segment")[0]
+    await manager.tasks.cancel_all()
+
+    assert announcement["first_word"] == 6
+    assert len(announcement["word_times"]) == WORDS - 6
+
+
+class Waits:
+    """Stands in for the engine's wait: remembers each moment the cursor was asked to wait for, as seconds after the
+    clip began, and does not wait. So the times the cursor follows are checked without any time passing."""
+
+    def __init__(self, probe: Callable[[], int] = lambda: 0) -> None:
+        self.moments: list[float] = []
+        self.shown: list[int] = []  # what `probe` read at each wait: how many words the cursor had shown by then
+        self.probe = probe
+
+    async def __call__(self, moment: float, done: Any) -> bool:
+        loop = asyncio.get_running_loop()
+        self.moments.append(moment - loop.time())  # the clock has not moved: this is the offset from the start of the clip
+        self.shown.append(self.probe())
+        await asyncio.sleep(0)
+        return False
+
+
+async def test_the_cursor_shows_each_word_when_its_audio_starts_the_first_one_included(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    waits = Waits(probe=lambda: len(cursor(listener)))
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    starts = [0.2, 0.3, 0.3, 1.1, 1.2] + [2.0 + index for index in range(WORDS - 5)]  # the engine's first boundary is late
+    tts = TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts)
+    engine = make_engine(manager, tts=tts)
+
+    engine.start_narration()
+    await listener.wait_for_clips(1)
+    await until(lambda: len(cursor(listener)) >= WORDS + 1)  # the loop's own update, then one for each word
+    await manager.tasks.cancel_all()
+
+    assert waits.moments[:WORDS] == pytest.approx(starts, abs=0.05)  # not a uniform step: the gaps are the clip's
+    # At the wait for word k the cursor has shown only the loop's own update and words 0 to k-1: a word is not shown before its wait.
+    assert waits.shown[:WORDS] == [1 + k for k in range(WORDS)]
+    assert [word for _, word in cursor(listener)][1 : WORDS + 1] == list(range(WORDS))  # the first update is the loop's own, before the audio
+
+
+async def test_the_cursor_waits_out_the_silence_the_browser_adds_before_a_later_clip(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = Waits()
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    settings = dataclasses.replace(Settings.fast(), inter_sentence_pause_s=0.35)
+    starts = [0.2 + 0.5 * index for index in range(WORDS)]
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=TimedTts("audio/mpeg", b"ID3" + b"\x00" * 300, lambda text: starts), settings=settings)
+
+    engine.start_narration()
+    await listener.wait_for_clips(2)  # the second is sent while the first is still playing: the browser queues it behind
+    await listener.ack()  # the first clip is over: the second one starts
+    await until(lambda: len(waits.moments) >= 2 * WORDS)
+    await manager.tasks.cancel_all()
+
+    assert [clip.gap_s for clip in listener.clips[:2]] == [0.0, pytest.approx(0.35)]
+    assert waits.moments[0] == pytest.approx(starts[0], abs=0.05)  # the first clip has no silence before it
+    assert waits.moments[WORDS] == pytest.approx(0.35 + starts[0], abs=0.05)  # the second starts after it, and after its own lead-in
+
+
+async def test_a_clip_sent_after_the_one_before_was_reported_played_has_no_silence_to_wait_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = Waits()
+    monkeypatch.setattr(NarrationEngine, "_wait_until", staticmethod(waits))
+    settings = dataclasses.replace(Settings.fast(), inter_sentence_pause_s=0.35)
+    tts = GateTts(BOOK[1])  # synthesis is slower than playback: the second sentence is not ready when the first ends
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager, tts=tts, settings=settings)
+
+    engine.start_narration()
+    await tts.reached.wait()
+    await listener.wait_for_clips(1)
+    await listener.ack()
+    await settle()  # the loop has taken the report
+    tts.release.set()
+    await listener.wait_for_clips(2)
+    await until(lambda: len(waits.moments) >= 2 * WORDS)
+    await manager.tasks.cancel_all()
+
+    assert listener.clips[1].gap_s == pytest.approx(0.35)  # the browser is asked as ever, and adds nothing behind a clip that has ended
+    assert waits.moments[WORDS] == pytest.approx(0.0, abs=0.05)  # so the cursor does not wait for a silence nobody heard
+
+
+# --- where the listener stopped: the owner's playback_stopped report ------------------------------------------------------
+
+
+async def playing_when_cut_in() -> tuple[ConnectionManager, PlayerSocket, NarrationEngine, Any]:
+    """Narration is on the last word of sentence 0, whose clip is playing and whose successor is queued; then the user
+    cuts in (generation 1)."""
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager)
+    engine.start_narration()
+    await listener.wait_for_clips(2)
+    await until(lambda: engine.current_word_idx == WORDS - 1)
+    playing = listener.clips[0]
+    manager.trigger_barge_in()
+    await settle()  # the messages about the cut-in are out before the browser, a network trip later, can answer
+    return manager, listener, engine, playing
+
+
+async def test_a_report_moves_the_resume_word_to_the_word_that_was_heard() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, word_idx=10)
+
+    assert (engine.current_sentence_idx, engine.current_word_idx) == (0, 10)  # not the server's estimate, word 14
+    sync = listener.messages("state_sync")[-1]
+    assert (sync["sentence_idx"], sync["word_offset"]) == (0, 10)  # every tab is told
+    assert (sync["flushed_ms"], sync["stop_latency_ms"]) == (812.5, 0.4)
+    engine.start_narration()
+    await listener.wait_for_clips(3)
+    resumed = listener.messages("audio_segment")[-1]
+    assert (resumed["sentence_idx"], resumed["first_word"]) == (0, 6)  # four words of pre-roll on top of the heard word
+    await manager.tasks.cancel_all()
+
+
+async def test_a_long_reply_flushed_in_one_report_is_accepted_and_recorded() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, flushed_ms=75_000.0)  # a reply is one clip and can run a minute and more
+
+    assert listener.messages("error") == []
+    assert manager.get_state_sync_message().flushed_ms == 75_000.0
+    assert engine.current_word_idx == 10  # and the word heard still counts
+    await manager.tasks.cancel_all()
+
+
+async def test_a_report_for_a_stop_that_a_newer_one_replaced_changes_nothing() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, generation=manager.generation - 1)
+    await listener.report_stop(playing, engine=engine, generation=manager.generation + 1)
+
+    assert engine.current_word_idx == WORDS - 1
+    sync = manager.get_state_sync_message()
+    assert (sync.flushed_ms, sync.stop_latency_ms) == (None, None)  # a number from another stop is not shown
+    await manager.tasks.cancel_all()
+
+
+async def test_a_report_that_comes_after_narration_has_started_again_does_not_move_the_new_cursor() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+    engine.start_narration()  # the user finished speaking and narration went on: a new clip is playing
+    await listener.wait_for_clips(3)
+    await until(lambda: engine.current_word_idx == WORDS - 1)
+
+    await listener.report_stop(playing, engine=engine, word_idx=12)  # late, and for the clip before the stop
+
+    assert engine.current_word_idx == WORDS - 1
+    await manager.tasks.cancel_all()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"segment_id": 987}, id="a clip that was not playing"),
+        pytest.param({"word_idx": WORDS}, id="a word the sentence does not have"),
+        pytest.param({"word_idx": 4000}, id="a word far past the sentence"),
+        pytest.param({"word_idx": None}, id="a clip that is not the document"),
+    ],
+)
+async def test_a_report_that_does_not_fit_the_clip_that_was_playing_leaves_the_cursor(fields: dict[str, Any]) -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, **fields)
+
+    assert (engine.current_sentence_idx, engine.current_word_idx) == (0, WORDS - 1)
+    await manager.tasks.cancel_all()
+
+
+async def test_a_word_before_the_start_of_a_resumed_clip_is_not_taken() -> None:
+    manager = ConnectionManager()
+    listener = await tab(manager)
+    engine = make_engine(manager)
+    engine.current_sentence_idx, engine.current_word_idx = 0, 10  # the clip that plays starts at word 6
+    engine.start_narration()
+    await listener.wait_for_clips(2)
+    await until(lambda: engine.current_word_idx == WORDS - 1)
+    manager.trigger_barge_in()
+
+    await listener.report_stop(listener.clips[0], engine=engine, word_idx=2)
+
+    assert engine.current_word_idx == WORDS - 1
+    await manager.tasks.cancel_all()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"word_idx": -1}, id="a negative word"),
+        pytest.param({"flushed_ms": -1.0}, id="negative flushed audio"),
+        pytest.param({"stop_latency_ms": -0.1}, id="a negative stop time"),
+        pytest.param({"flushed_ms": 1e9}, id="an hour of flushed audio"),
+        pytest.param({"flushed_ms": 600_001.0}, id="just over ten minutes of flushed audio"),
+        pytest.param({"stop_latency_ms": float("nan")}, id="no number"),
+        pytest.param({"generation": -1}, id="a negative generation"),
+        pytest.param({"word_idx": True}, id="a boolean for a word"),
+        pytest.param({"word_idx": 2.5}, id="a fraction of a word"),
+        pytest.param({"segment_id": "7"}, id="text for a clip"),
+    ],
+)
+async def test_a_report_with_a_value_out_of_range_is_refused_and_nothing_is_kept(fields: dict[str, Any]) -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+
+    await listener.report_stop(playing, engine=engine, **fields)
+
+    assert engine.current_word_idx == WORDS - 1
+    sync = manager.get_state_sync_message()
+    assert (sync.flushed_ms, sync.stop_latency_ms) == (None, None)
+    assert listener.messages("error")  # the sender is told, as for any message it gets wrong
+    await manager.tasks.cancel_all()
+
+
+async def test_only_the_owner_can_say_where_the_audio_stopped() -> None:
+    manager, owner, engine, playing = await playing_when_cut_in()
+    other = await tab(manager)
+
+    await other.report_stop(playing, engine=engine, word_idx=10)
+
+    assert engine.current_word_idx == WORDS - 1
+    assert manager.get_state_sync_message().flushed_ms is None
+    assert owner.messages("error") == [] and other.messages("error") == []  # dropped quietly
+    await manager.tasks.cancel_all()
+
+
+async def test_the_clip_a_next_left_behind_cannot_be_reported_into_the_new_sentence() -> None:
+    manager, listener, engine, playing = await playing_when_cut_in()
+    engine.next_sentence()  # a navigation ends the sentence that was playing
+
+    await listener.report_stop(playing, engine=engine, word_idx=10)
+
+    assert (engine.current_sentence_idx, engine.current_word_idx)[0] == 1
+    assert engine.current_word_idx != 10
+    await manager.tasks.cancel_all()
 
 
 # --- one sentence ahead, and no more (N16) --------------------------------------------------------------------------------

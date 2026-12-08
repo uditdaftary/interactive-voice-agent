@@ -55,7 +55,9 @@ def test_websocket_handshake_and_initial_state_sync(isolated_app) -> None:
             assert init_msg["cadence"] == 1.0
             assert init_msg["sentence_idx"] == 0
             assert init_msg["word_offset"] == 0
-            assert init_msg["latency_ms"] is None  # nothing has been measured, so no number is shown
+            # nothing has been measured, so no number is shown
+            assert (init_msg["detect_to_send_ms"], init_msg["stop_latency_ms"], init_msg["flushed_ms"]) == (None, None, None)
+            assert "latency_ms" not in init_msg
 
             assert manager.connection_count == 1
 
@@ -105,8 +107,8 @@ def test_client_voice_start_action(isolated_app) -> None:
             barge_in_event = ws.receive_json()
             assert barge_in_event["type"] == "barge_in"
             assert barge_in_event["generation"] == 1
-            assert barge_in_event["latency_ms"] is None  # the server measures neither: null, not a constant
-            assert barge_in_event["flushed_samples"] is None
+            assert barge_in_event["detect_to_send_ms"] is None  # no onset frame in a push-to-talk press: null, not a constant
+            assert "latency_ms" not in barge_in_event and "flushed_samples" not in barge_in_event
 
             # 2. Receives updated state_sync with LISTENING
             state_event = ws.receive_json()
@@ -198,7 +200,15 @@ def test_bidirectional_binary_pcm_audio_streaming(isolated_app) -> None:
             segment_id = asyncio.run(manager.send_audio(synth_chunk, gap_s=0.25))
 
             announcement = receive_event(ws)  # the chunk was heard, so a vad_event may come first
-            assert announcement == {"type": "audio_segment", "segment_id": segment_id, "generation": 0, "gap_s": 0.25}
+            assert announcement == {
+                "type": "audio_segment",
+                "segment_id": segment_id,
+                "generation": 0,
+                "gap_s": 0.25,
+                "sentence_idx": None,
+                "first_word": 0,
+                "word_times": [],
+            }
             client_received = ws.receive_bytes()
             assert client_received == synth_chunk
             assert len(client_received) == 960
