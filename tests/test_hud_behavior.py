@@ -763,6 +763,9 @@ def test_the_flash_tag_says_how_much_was_flushed_when_the_page_knows_and_that_it
     assert labels == ["Stopped", "Flushed 8.5 s", "Flushed 0.0 s", "Flushed 0.3 s"]
 
 
+# --- a stop this tab measured, and the page's output choices -------------------------------------------------------------
+
+
 def test_a_pending_stop_counts_only_while_it_is_recent() -> None:
     results = call_hud_function(
         "freshPendingStop",
@@ -774,3 +777,23 @@ def test_a_pending_stop_counts_only_while_it_is_recent() -> None:
         ],
     )
     assert results == [None, {"stop": {"flushedMs": 800}, "at": 4500}, None, None]
+
+
+def test_showing_a_choice_marks_only_the_chosen_button() -> None:
+    result = run_hud_script(
+        ("showToggle",),
+        """
+        const marks = {};
+        const element = (id) => ({ classList: { toggle: (name, on) => { marks[id] = on; } } });
+        globalThis.document = { getElementById: (id) => (id === 'host-output-btn-missing' ? null : element(id)) };
+        showToggle('host-output', 'headset', ['speakers', 'headset']);
+        showToggle('output', 'browser', ['browser', 'host']);
+        return marks;
+        """,
+    )
+    assert result == {
+        "host-output-btn-speakers": False,
+        "host-output-btn-headset": True,
+        "output-btn-browser": True,
+        "output-btn-host": False,
+    }

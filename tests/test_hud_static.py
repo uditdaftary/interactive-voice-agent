@@ -259,8 +259,8 @@ def test_the_question_panel_label_is_never_given_a_state_the_page_made_up() -> N
 
 
 MEASURED_NUMBERS = [
-    ("measure-stop-latency", "Stop latency (browser)"),
-    ("measure-flushed", "Flushed audio (browser)"),
+    ("measure-stop-latency", "Stop latency (output)"),  # the browser's report, or the host drain: whichever output played
+    ("measure-flushed", "Flushed audio (output)"),
     ("measure-detect-to-send", "Detect to send (server)"),
 ]
 
@@ -298,7 +298,8 @@ def test_the_stop_latency_is_measured_with_the_browsers_own_clock_from_the_event
 def test_the_diagnostics_strip_holds_only_measured_or_server_reported_values_in_sentence_case() -> None:
     strip = HUD_SOURCE[HUD_SOURCE.index('<section class="diagnostics-strip">') : HUD_SOURCE.index("</section>", HUD_SOURCE.index('<section class="diagnostics-strip">'))]
     labels = re.findall(r'<span class="label">([^<]*)</span>', strip)
-    assert labels == ["Stop latency (browser)", "Flushed audio (browser)", "Detect to send (server)", "Active LLM engine"]
+    # The first two are the stop's own numbers from whichever output played: the browser's report, or the host's drain.
+    assert labels == ["Stop latency (output)", "Flushed audio (output)", "Detect to send (server)", "Active LLM engine"]
     # Each value starts as "not measured" or "not reported" and is set from what the server sent.
     assert re.findall(r'<span class="val num" id="[a-z-]+">([^<]*)</span>', strip) == ["not measured"] * 3 + ["not reported"]
     assert strip.count('class="diag-cell"') == 4
@@ -314,6 +315,11 @@ def test_the_flash_tag_is_in_sentence_case_and_says_what_the_page_flushed() -> N
     assert "flashTag.innerText = flushLabel(pending === null ? null : pending.stop);" in HUD_SOURCE
 
 
+def test_no_latency_figure_is_claimed_that_nothing_measures() -> None:
+    lowered = HUD_SOURCE.lower()
+    assert "sub-50" not in lowered and "atomic drain" not in lowered and "wave disruption" not in lowered
+
+
 def test_a_stop_that_stops_nothing_drops_an_old_pending_stop_and_a_speak_press_ignores_one() -> None:
     stop_all = HUD_SOURCE[HUD_SOURCE.index("    stopAllAudio(receivedAt = performance.now()) {") :][:500]
     assert "freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS)" in stop_all
@@ -321,6 +327,22 @@ def test_a_stop_that_stops_nothing_drops_an_old_pending_stop_and_a_speak_press_i
     assert "freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS)" in take
 
 
-def test_no_latency_figure_is_claimed_that_nothing_measures() -> None:
-    lowered = HUD_SOURCE.lower()
-    assert "sub-50" not in lowered and "atomic drain" not in lowered and "wave disruption" not in lowered
+def test_the_output_controls_sit_beside_the_microphone_source_in_sentence_case() -> None:
+    header = HUD_SOURCE[HUD_SOURCE.index('<div class="header-telemetry">') : HUD_SOURCE.index('<span class="faint">STATE:</span>')]
+    assert header.index('id="mic-toggle-group"') < header.index('id="output-toggle-group"') < header.index('id="host-output-toggle-group"')
+    for button_id, label in (
+        ("output-btn-browser", "Browser"),
+        ("output-btn-host", "Host"),
+        ("host-output-btn-speakers", "Speakers"),
+        ("host-output-btn-headset", "Headset"),
+    ):
+        assert re.search(rf'id="{button_id}"[^>]*>\s*<span>{label}</span>', header), button_id
+    assert "onclick=\"switchAudioOutput('browser')\"" in header and "onclick=\"switchHostOutput('headset')\"" in header
+
+
+def test_the_output_choices_are_sent_to_the_server_and_shown_from_its_state_sync() -> None:
+    assert "wsClient.send({ type: 'set_audio_output', output })" in HUD_SOURCE
+    assert "wsClient.send({ type: 'set_host_output', output })" in HUD_SOURCE
+    assert "showAudioOutput(msg.audio_output);" in HUD_SOURCE and "showHostOutput(msg.host_output);" in HUD_SOURCE
+    assert "case 'output_error':" in HUD_SOURCE
+    assert "window.switchAudioOutput = switchAudioOutput;" in HUD_SOURCE and "window.switchHostOutput = switchHostOutput;" in HUD_SOURCE

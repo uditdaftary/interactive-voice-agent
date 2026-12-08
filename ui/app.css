@@ -278,6 +278,10 @@ code, .mono { font-family: var(--mono); font-stretch: 90%; font-variation-settin
 .mic-toggle-group .btn .tab {
   width: 44px;
 }
+/* A choice with no icon tab: the text sits in even padding. */
+.mic-toggle-group.plain .btn {
+  padding: 0 14px;
+}
 .mic-toggle-group .btn.active {
   border-color: var(--ink);
   color: var(--ink);

@@ -68,6 +68,28 @@
         </div>
       </div>
       <div class="item">
+        <span class="faint">Output:</span>
+        <div class="mic-toggle-group plain" id="output-toggle-group">
+          <button type="button" class="btn active" id="output-btn-browser" onclick="switchAudioOutput('browser')" title="The page plays the voice">
+            <span>Browser</span>
+          </button>
+          <button type="button" class="btn" id="output-btn-host" onclick="switchAudioOutput('host')" title="This machine's speakers play the voice, through the server">
+            <span>Host</span>
+          </button>
+        </div>
+      </div>
+      <div class="item">
+        <span class="faint">Near the speakers:</span>
+        <div class="mic-toggle-group plain" id="host-output-toggle-group">
+          <button type="button" class="btn active" id="host-output-btn-speakers" onclick="switchHostOutput('speakers')" title="Speech heard while the host plays is taken for the agent's own voice: hands-free interrupt is off until it stops, and Speak still works. No effect while the output is the browser.">
+            <span>Speakers</span>
+          </button>
+          <button type="button" class="btn" id="host-output-btn-headset" onclick="switchHostOutput('headset')" title="The microphone does not hear the agent, so speaking over it interrupts it. No effect while the output is the browser.">
+            <span>Headset</span>
+          </button>
+        </div>
+      </div>
+      <div class="item">
         <span class="faint">STATE:</span>
         <span class="state-pill narrating" id="header-state-pill"><i></i>NARRATING</span>
       </div>
@@ -336,11 +358,11 @@
   <!-- ========================================== -->
   <section class="diagnostics-strip">
     <div class="diag-cell">
-      <span class="label">Stop latency (browser)</span>
+      <span class="label">Stop latency (output)</span>
       <span class="val num" id="measure-stop-latency">not measured</span>
     </div>
     <div class="diag-cell">
-      <span class="label">Flushed audio (browser)</span>
+      <span class="label">Flushed audio (output)</span>
       <span class="val num" id="measure-flushed">not measured</span>
     </div>
     <div class="diag-cell">
@@ -665,6 +687,33 @@
     if (sendWs && wsClient && wsClient.isConnected) {
       wsClient.send({ type: 'set_mic_source', source: source });
     }
+  }
+
+  // --- AUDIO OUTPUT: THE PAGE, OR THE SERVER'S OWN SPEAKERS ---
+  // Both are the server's settings, and every state_sync carries them, so every tab shows the same choice. A choice made
+  // here is sent, and shown when the server's state_sync says it took effect (a host output that cannot be opened stays
+  // on the browser).
+  function showToggle(prefix, active, options) {
+    options.forEach((option) => {
+      const button = document.getElementById(`${prefix}-btn-${option}`);
+      if (button) button.classList.toggle('active', option === active);
+    });
+  }
+
+  function showAudioOutput(output) {
+    showToggle('output', output, ['browser', 'host']);
+  }
+
+  function showHostOutput(output) {
+    showToggle('host-output', output, ['speakers', 'headset']);
+  }
+
+  function switchAudioOutput(output) {
+    if (wsClient && wsClient.isConnected) wsClient.send({ type: 'set_audio_output', output });
+  }
+
+  function switchHostOutput(output) {
+    if (wsClient && wsClient.isConnected) wsClient.send({ type: 'set_host_output', output });
   }
 
   // --- NARRATIVE STREAMING ENGINE ---
@@ -1945,6 +1994,10 @@
           // The server stays on the browser microphone and says so in the state_sync that follows.
           showStatusError(`Host microphone unavailable: ${errorDetail(msg)}`);
           break;
+        case 'output_error':
+          // The server stays on, or goes back to, the browser output and says so in the state_sync that follows.
+          showStatusError(`Host output unavailable: ${errorDetail(msg)}`);
+          break;
         case 'error':
           showStatusError(msg.detail === 'playback stalled'
             ? 'Playback stalled. Press play to continue.'
@@ -2001,6 +2054,12 @@
       }
       if (msg.hands_free !== undefined) {
         showHandsFree(msg.hands_free);
+      }
+      if (msg.audio_output) {
+        showAudioOutput(msg.audio_output);
+      }
+      if (msg.host_output) {
+        showHostOutput(msg.host_output);
       }
       if (msg.cadence !== undefined) {
         setCadence(msg.cadence, null, false);
@@ -2732,6 +2791,8 @@
   window.wsClient = wsClient;
   window.selectVoice = selectVoice;
   window.switchMicSource = switchMicSource;
+  window.switchAudioOutput = switchAudioOutput;
+  window.switchHostOutput = switchHostOutput;
   window.setCadence = setCadence;
   window.togglePlayPause = togglePlayPause;
   window.triggerBargeIn = triggerBargeIn;
