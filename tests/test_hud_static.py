@@ -319,3 +319,8 @@ def test_a_stop_that_stops_nothing_drops_an_old_pending_stop_and_a_speak_press_i
     assert "freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS)" in stop_all
     take = HUD_SOURCE[HUD_SOURCE.index("    takePendingStop() {") :][:300]
     assert "freshPendingStop(this.pendingStop, performance.now(), PENDING_STOP_MS)" in take
+
+
+def test_no_latency_figure_is_claimed_that_nothing_measures() -> None:
+    lowered = HUD_SOURCE.lower()
+    assert "sub-50" not in lowered and "atomic drain" not in lowered and "wave disruption" not in lowered
