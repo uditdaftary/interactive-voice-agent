@@ -253,8 +253,8 @@ class HostAudioOutput:
         return (
             self._writing > 0
             or self._ring.is_actively_playing()
-            or bool(self._watchers)
-            or bool(self._in_flight)
+            or any(not future.done() for _, _, future in self._watchers)
+            or any(not future.done() for future in self._in_flight)
             or self._clock() < self._quiet_until
         )
 

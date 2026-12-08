@@ -667,7 +667,9 @@ class NarrationEngine:
             # Each word, the first included, is shown when its audio starts: after the silence before the clip, and after
             # the clip's own lead-in to its first word.
             if queued is not None:
-                if not await self.manager.wait_host_position(queued.start + round(clip.word_times[offset] * OUTPUT_SAMPLE_RATE)):
+                position = queued.start + round(clip.word_times[offset] * OUTPUT_SAMPLE_RATE)
+                # Bounded like the browser's report: a stream that stalls without a word leaves the clip "stalled", not waited on.
+                if not await self.manager.wait_host_position(position, max(0.0, deadline - loop.time())):
                     break
             elif await self._wait_until(began + clip.lead_s + clip.word_times[offset], done):
                 break
@@ -727,7 +729,7 @@ class NarrationEngine:
                     raise clip
                 outcome = await self._play(clip)
                 if outcome == "stalled":
-                    logger.warning("Narration paused: the browser never reported a clip played.")
+                    logger.warning("Narration paused: no report came that a clip was played (the page, or the host output, stopped playing).")
                     await self.manager.broadcast_json(ErrorMessage(detail="playback stalled"))
                     self.manager.session.transition("PAUSED", "playback_stalled")
                     return

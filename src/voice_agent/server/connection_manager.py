@@ -675,10 +675,20 @@ class ConnectionManager:
         and for one the speakers have already played out."""
         return self._host_clips.get(segment_id)
 
-    async def wait_host_position(self, position: int) -> bool:
-        """Wait until the speakers have played up to `position` of the host output. False when a stop came first."""
+    async def wait_host_position(self, position: int, timeout_s: float) -> bool:
+        """Wait until the speakers have played up to `position` of the host output. False when a stop came first, or when
+        `timeout_s` passed: a stream that stopped calling back without saying so must not hold the caller for ever."""
         host = self._host
-        return False if host is None else await host.watch(position)
+        if host is None:
+            return False
+        reached = host.watch(position)
+        try:
+            # Not wait_for: before Python 3.12 it returns the result and drops a cancellation that arrives once the future
+            # is done, and a stop resolves this future before it cancels the task that waits (a barge-in, a pause).
+            await asyncio.wait({reached}, timeout=timeout_s)
+            return reached.done() and reached.result()
+        finally:
+            reached.cancel()  # a no-op once it is done
 
     async def _send_audio(self, data: bytes, gap_s: float, generation: int, words: Optional[ClipWords]) -> Optional[int]:
         async with self._audio_lock:

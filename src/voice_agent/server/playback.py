@@ -73,7 +73,7 @@ class PlaybackTracker:
             if segment.done.done():
                 return segment.done.result()
             logger.warning(
-                "No playback_done for segment %d after %.1f s; going on without it. Is the tab playing audio?",
+                "No playback_done for segment %d after %.1f s; going on without it. Is the tab, or the host output, playing audio?",
                 segment_id,
                 timeout_s,
             )

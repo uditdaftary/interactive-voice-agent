@@ -7,7 +7,6 @@ backend, 16-bit WAV from pyttsx3, 16-bit or float WAV from Pocket.
 
 import io
 
-import av
 import numpy as np
 
 
@@ -20,6 +19,8 @@ def decode_clip(data: bytes, sample_rate: int) -> np.ndarray:
 
     Raises ClipDecodeError for anything that is not a decodable clip with at least one sample.
     """
+    import av  # imported here: the browser output decodes nothing, and a server that never plays on the host needs no PyAV
+
     parts: list[np.ndarray] = []
     try:
         with av.open(io.BytesIO(data), mode="r") as container:

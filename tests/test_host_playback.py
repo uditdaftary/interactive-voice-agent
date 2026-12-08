@@ -2,6 +2,7 @@
 the speakers have played it, and a barge-in or a pause drains the buffer once and reports what it dropped."""
 
 import asyncio
+import dataclasses
 import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -341,3 +342,22 @@ async def test_a_new_owner_does_not_restart_audio_that_is_not_theirs(rig: Rig) -
 
     assert rig.drains == [] and rig.manager.state == "NARRATING"
     assert np.all(rig.pull(480) != 0)  # still playing the same clip
+
+
+async def test_a_stream_that_stops_pulling_without_a_word_pauses_narration_instead_of_waiting_for_ever() -> None:
+    """Some drivers stop calling back when a device goes, and never say so. The clip is waited for like the browser's: past
+    its length and `playback_ack_timeout_s`, and then the session pauses and says why."""
+    rig = await open_rig(["one"])  # one word, 0.2 s
+    rig.engine.settings = dataclasses.replace(rig.engine.settings, playback_ack_timeout_s=0.05)
+    try:
+        rig.engine.start_narration()
+        await until(lambda: rig.manager.host_clip(1) is not None)
+
+        await until(lambda: rig.manager.state == "PAUSED", timeout_s=3.0)  # nothing is ever pulled from the stream
+
+        await rig.tab.wait_until(lambda: any(message.get("detail") == "playback stalled" for message in rig.tab.messages("error")))
+        await until(lambda: rig.manager.tasks.get("narration") is None)
+    finally:
+        rig.manager.session.transition("PAUSED", "test over")
+        await rig.manager.tasks.cancel_all()
+        await rig.output.close()
