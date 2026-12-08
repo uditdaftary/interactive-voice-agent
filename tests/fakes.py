@@ -6,9 +6,11 @@ the engine actually asked for.
 """
 
 import asyncio
+import io
 import json
 import threading
 import time
+import wave
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -83,6 +85,30 @@ async def wait_for_state(session: Any, state: str, timeout_s: float = 5.0) -> No
     session.add_listener(lambda old, new, reason: reached.set() if new == state else None)
     async with asyncio.timeout(timeout_s):
         await reached.wait()
+
+
+def spoken_samples(text: str) -> np.ndarray:
+    """What `WavTts` says for `text`: 0.2 s a word of samples that are never 0, so that silence is silence."""
+    return (np.arange(len(text.split()) * SAMPLES_PER_WORD) % 20000 + 1).astype(np.int16)
+
+
+def wav_bytes(samples: np.ndarray, rate: int = TTS_SAMPLE_RATE) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(rate)
+        clip.writeframes(samples.tobytes())
+    return buffer.getvalue()
+
+
+class WavTts(FakeTts):
+    """A voice that returns what a real one does, a WAV, here at the host output's own rate. `FakeTts` makes raw PCM, which
+    only the browser path (that never looks inside a clip) can take."""
+
+    async def synthesize(self, text: str, voice_id: str, cadence: float) -> SpeechAudio:
+        self.calls.append((text, voice_id, cadence))
+        return SpeechAudio(wav_bytes(spoken_samples(text)), "audio/wav")
 
 
 class FailingTts(FakeTts):

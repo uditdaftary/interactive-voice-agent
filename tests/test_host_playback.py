@@ -2,10 +2,8 @@
 the speakers have played it, and a barge-in or a pause drains the buffer once and reports what it dropped."""
 
 import asyncio
-import io
 import logging
 import threading
-import wave
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -13,13 +11,12 @@ from typing import Any
 import numpy as np
 import pytest
 
-from fakes import SAMPLES_PER_WORD, FakeLLM, FakeOutputDriver, FakeSearch, FakeTts, RecordingSocket
+from fakes import SAMPLES_PER_WORD, FakeLLM, FakeOutputDriver, FakeSearch, RecordingSocket, WavTts, spoken_samples, wav_bytes
 from voice_agent.audio.host_output import OUTPUT_SAMPLE_RATE, HostAudioOutput
 from voice_agent.server import connection_manager as manager_module
 from voice_agent.server.connection_manager import ConnectionManager
 from voice_agent.server.narration import NarrationEngine
 from voice_agent.settings import Settings
-from voice_agent.tts.backends import SpeechAudio
 from voice_agent.tts.word_times import word_start_times
 
 FIRST = "alpha beta gamma delta"  # four words, so 0.8 s of audio
@@ -27,27 +24,7 @@ SECOND = "epsilon zeta"
 BOOK = [FIRST, SECOND]
 
 
-def clip_samples(text: str) -> np.ndarray:
-    """What the stand-in voice says for `text`: 0.2 s a word, every sample non-zero so that silence is silence."""
-    return (np.arange(len(text.split()) * SAMPLES_PER_WORD) % 20000 + 1).astype(np.int16)
-
-
-def wav_bytes(samples: np.ndarray, rate: int = OUTPUT_SAMPLE_RATE) -> bytes:
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as clip:
-        clip.setnchannels(1)
-        clip.setsampwidth(2)
-        clip.setframerate(rate)
-        clip.writeframes(samples.tobytes())
-    return buffer.getvalue()
-
-
-class WavTts(FakeTts):
-    """A voice that returns what a real one does: a WAV, here at the output's rate."""
-
-    async def synthesize(self, text: str, voice_id: str, cadence: float) -> SpeechAudio:
-        self.calls.append((text, voice_id, cadence))
-        return SpeechAudio(wav_bytes(clip_samples(text)), "audio/wav")
+clip_samples = spoken_samples
 
 
 def word_positions(text: str) -> list[int]:

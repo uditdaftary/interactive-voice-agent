@@ -429,7 +429,7 @@ class ConnectionManager:
         logger.warning("The host audio output was lost (%s): pausing, and back to the browser output", detail)
         self.announce_output_error(f"the host audio output stopped: {detail}")
         self.session.transition("PAUSED", "output_lost")
-        self.tasks.spawn(self.switch_audio_output("browser"), "output", replace=False)
+        self.tasks.spawn(self.switch_audio_output("browser"), "output")
 
     def announce_vad(self, *, speech_active: bool, dbfs: float, noise_floor_dbfs: float, threshold_dbfs: float) -> None:
         """Send every tab the detector's level, for the HUD meter. The caller limits how often."""
