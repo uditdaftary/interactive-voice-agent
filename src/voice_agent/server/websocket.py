@@ -24,8 +24,10 @@ from voice_agent.server.schemas import (
     PlaybackStoppedMessage,
     QueryInterruptionMessage,
     SelectVoiceMessage,
+    SetAudioOutputMessage,
     SetCadenceMessage,
     SetHandsFreeMessage,
+    SetHostOutputMessage,
     SetMicSourceMessage,
     UpdateLLMConfigMessage,
     InvalidClientMessage,
@@ -217,6 +219,14 @@ async def handle_client_text_message(
         # The tab the user points at the microphone takes the audio with it, from whichever tab had it.
         manager.claim_ownership(websocket, explicit=True)
         await manager.switch_mic_source(msg.source)
+        await manager.broadcast_state()
+
+    elif isinstance(msg, SetAudioOutputMessage):
+        await manager.switch_audio_output(msg.output)
+        await manager.broadcast_state()
+
+    elif isinstance(msg, SetHostOutputMessage):
+        manager.set_host_output(msg.output)
         await manager.broadcast_state()
 
     elif isinstance(msg, VoiceStartMessage):

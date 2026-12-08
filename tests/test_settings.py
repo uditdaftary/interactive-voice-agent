@@ -142,7 +142,7 @@ def test_the_new_settings_come_last_and_fast_leaves_them_alone() -> None:
     names = [field.name for field in dataclasses.fields(Settings)]
     first = names.index("llm_provider")
     assert names[first : first + 5] == ["llm_provider", "builtin_model", "builtin_backend", "builtin_start_timeout_s", "tts_fallbacks"]
-    assert names[-3:] == ["vad_turn_end_ms", "vad_onset_frames", "vad_speech_rms"]  # appended after them, at the end
+    assert names[-5:] == ["vad_turn_end_ms", "vad_onset_frames", "vad_speech_rms", "audio_output", "host_output"]  # at the end
     assert Settings.fast().builtin_start_timeout_s == 180.0  # waiting for a model to load is not pacing
 
 
@@ -200,3 +200,29 @@ def test_the_lowest_speech_level_is_the_detectors_own_floor() -> None:
     assert load_settings({"VOICE_AGENT_VAD_SPEECH_RMS": str(MIN_SPEECH_RMS)}).vad_speech_rms == MIN_SPEECH_RMS
     with pytest.raises(ValueError, match="at least 0.001"):
         load_settings({"VOICE_AGENT_VAD_SPEECH_RMS": "0.0009"})
+
+
+def test_the_voice_comes_out_of_the_browser_and_the_host_expects_speakers_by_default() -> None:
+    s = Settings()
+    assert (s.audio_output, s.host_output) == ("browser", "speakers")
+    assert load_settings({}) == s
+
+
+def test_audio_output_and_host_output_are_read_from_the_environment_in_any_case() -> None:
+    loaded = load_settings({"VOICE_AGENT_AUDIO_OUTPUT": " Host ", "VOICE_AGENT_HOST_OUTPUT": "HEADSET"})
+    assert (loaded.audio_output, loaded.host_output) == ("host", "headset")
+
+
+@pytest.mark.parametrize(
+    "variable, raw",
+    [
+        ("VOICE_AGENT_AUDIO_OUTPUT", "speakers"),
+        ("VOICE_AGENT_AUDIO_OUTPUT", ""),
+        ("VOICE_AGENT_AUDIO_OUTPUT", "mock"),
+        ("VOICE_AGENT_HOST_OUTPUT", "host"),
+        ("VOICE_AGENT_HOST_OUTPUT", "earbuds"),
+    ],
+)
+def test_a_bad_output_setting_fails_at_load_and_names_the_variable(variable: str, raw: str) -> None:
+    with pytest.raises(ValueError, match=variable):
+        load_settings({variable: raw})

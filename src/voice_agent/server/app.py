@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from fastapi.staticfiles import StaticFiles
 
+from voice_agent.audio.host_output import HostAudioOutput
 from voice_agent.audio.hub import AudioHub
 from voice_agent.builtin.server import BuiltinServer
 from voice_agent.document.parser import DOCUMENT_EXTENSIONS, DocumentParseError, DocumentParser
@@ -180,8 +181,15 @@ async def lifespan(app: FastAPI):
     logger.info("Starting up Interactive Voice Agent Server.")
     engine: Optional[NarrationEngine] = getattr(app.state, "narration_engine", None)
     hub: Optional[AudioHub] = getattr(app.state, "audio_hub", None)
+    host_output: Optional[HostAudioOutput] = getattr(app.state, "host_output", None)
+    manager: Optional[ConnectionManager] = getattr(app.state, "connection_manager", None)
+    settings: Optional[Settings] = getattr(app.state, "settings", None)
     if hub is not None:
         hub.start()
+    if manager is not None and settings is not None and settings.audio_output == "host":
+        # A device that cannot be opened is reported (a WARNING, and `output_error` to any tab already connected) and
+        # the app starts on the browser output.
+        await manager.switch_audio_output("host")
     if isinstance(engine, NarrationEngine):  # a stand-in engine has no built-in server to manage
         # Returns at once: the built-in model, when it is the provider, loads in a background task.
         engine.start_builtin_if_selected()
@@ -195,9 +203,12 @@ async def lifespan(app: FastAPI):
             if engine is not None:
                 engine.pause_narration()
         finally:
-            if isinstance(engine, NarrationEngine):
-                await engine.stop_builtin()  # whatever else fails on the way out, no llama-server outlives the app
-    manager: Optional[ConnectionManager] = getattr(app.state, "connection_manager", None)
+            try:
+                if isinstance(engine, NarrationEngine):
+                    await engine.stop_builtin()  # whatever else fails on the way out, no llama-server outlives the app
+            finally:
+                if host_output is not None:
+                    await host_output.close()  # nor an output stream
     if manager is not None:
         await manager.tasks.cancel_all()
         manager.shutdown_stt_executor()
@@ -217,6 +228,7 @@ def create_app(
     allowed_hosts: Optional[list[str]] = None,
     builtin_factory: Optional[Callable[[str], BuiltinServer]] = None,
     host_stream_factory: Optional[Callable[..., Any]] = None,
+    host_output_stream_factory: Optional[Callable[..., Any]] = None,
 ) -> FastAPI:
     """Create and configure the unified FastAPI application.
 
@@ -235,6 +247,7 @@ def create_app(
         allowed_hosts: Host header names the server answers to. Defaults to loopback only; tests add `testserver`.
         host_stream_factory: Opens the host microphone's input stream (the keyword arguments of
             `sounddevice.InputStream`). Defaults to `sounddevice`; tests pass a fake, so none opens a real device.
+        host_output_stream_factory: The same for the host speakers' output stream (`sounddevice.OutputStream`).
 
     Returns:
         Configured FastAPI application instance.
@@ -284,6 +297,12 @@ def create_app(
     )
     app.state.audio_hub = hub
     manager.attach_hub(hub)
+
+    # The machine's speakers, opened only while the audio output is `host` (see `lifespan` and `switch_audio_output`).
+    host_output = HostAudioOutput(stream_factory=host_output_stream_factory)
+    app.state.host_output = host_output
+    manager.attach_host_output(host_output)
+    manager.set_host_output(resolved_settings.host_output)
 
     # STT is built on first use by ensure_stt_engine; only an injected or pre-set engine is stored here.
     app.state.stt_engine = stt_engine if stt_engine is not None else manager.stt_engine
@@ -366,6 +385,8 @@ def create_app(
                 "active_voice": mgr.active_voice,
                 "cadence": mgr.cadence,
                 "mic_source": mgr.mic_source,
+                "audio_output": mgr.audio_output,
+                "host_output": mgr.host_output,
                 "state": mgr.state,
             },
             "document": {
@@ -398,6 +419,10 @@ def create_app(
             mgr.set_cadence(body.cadence)
         if body.mic_source is not None:
             await mgr.switch_mic_source(body.mic_source)
+        if body.host_output is not None:
+            mgr.set_host_output(body.host_output)
+        if body.audio_output is not None:
+            await mgr.switch_audio_output(body.audio_output)
 
         # Broadcast state synchronization to clients
         await mgr.broadcast_state()
@@ -409,6 +434,8 @@ def create_app(
                 "active_voice": mgr.active_voice,
                 "cadence": mgr.cadence,
                 "mic_source": mgr.mic_source,
+                "audio_output": mgr.audio_output,
+                "host_output": mgr.host_output,
             },
         }
 

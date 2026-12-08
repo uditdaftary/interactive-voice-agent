@@ -21,7 +21,7 @@ from pydantic import (
 from voice_agent.audio.hub import MicSource
 from voice_agent.builtin.manifest import load_manifest
 from voice_agent.orchestrator.state_machine import SessionStateName
-from voice_agent.settings import PROVIDER_NAME_PATTERN
+from voice_agent.settings import PROVIDER_NAME_PATTERN, AudioOutput, HostOutput
 
 # ============================================================================
 # Shared field constraints (REST bodies and WebSocket client messages)
@@ -109,6 +109,22 @@ class SetMicSourceMessage(BaseProtocolMessage):
         ...,
         description="Microphone source: 'browser' (Web Audio PCM) or 'host' (sounddevice)",
     )
+
+
+class SetAudioOutputMessage(BaseProtocolMessage):
+    """Client request to play the agent's voice through the page ('browser') or this machine's speakers ('host'). Any
+    audio that is playing stops as a pause stops it, and narration, if it was running, goes on from the cursor."""
+
+    type: Literal["set_audio_output"] = "set_audio_output"
+    output: AudioOutput = Field(..., description="'browser' (the page plays it) or 'host' (the server's own output stream)")
+
+
+class SetHostOutputMessage(BaseProtocolMessage):
+    """Client request to say what is near the microphone while the host plays: 'speakers' (hands-free barge-in is off
+    while it plays) or 'headset' (it stays on). It has no effect while the audio output is 'browser'."""
+
+    type: Literal["set_host_output"] = "set_host_output"
+    output: HostOutput = Field(..., description="'speakers' or 'headset'")
 
 
 class VoiceStartMessage(BaseProtocolMessage):
@@ -218,6 +234,8 @@ class ConfigUpdateRequest(BaseModel):
     active_voice: Optional[VoiceId] = None
     cadence: Optional[Cadence] = None
     mic_source: Optional[MicSource] = None
+    audio_output: Optional[AudioOutput] = None
+    host_output: Optional[HostOutput] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -256,6 +274,8 @@ class TextDocumentRequest(BaseModel):
 ClientMessage = Union[
     SelectVoiceMessage,
     SetMicSourceMessage,
+    SetAudioOutputMessage,
+    SetHostOutputMessage,
     VoiceStartMessage,
     SetHandsFreeMessage,
     SetCadenceMessage,
@@ -311,13 +331,17 @@ class StateSyncMessage(BaseProtocolMessage):
     stop_latency_ms: Optional[float] = Field(
         default=None,
         description=(
-            "The owner's browser's last measured time from receiving a stop to its sources being stopped, in milliseconds; "
-            "null until one is measured"
+            "The last measured time from receiving a stop to the audio being stopped, in milliseconds: the owner's browser's "
+            "from the event to its sources being stopped, or with the host output the time the server's drain of its buffer "
+            "took (the audio the device already holds plays on after it). Null until one is measured"
         ),
     )
     flushed_ms: Optional[float] = Field(
         default=None,
-        description="The audio the owner's browser last discarded when it stopped, the playing clip's rest included, in milliseconds; null until measured",
+        description=(
+            "The audio last discarded when playback stopped, the playing clip's rest included, in milliseconds: what the "
+            "owner's browser dropped, or with the host output what the drain dropped. Null until measured"
+        ),
     )
     mic_owner: bool = Field(
         default=True,
@@ -348,6 +372,14 @@ class StateSyncMessage(BaseProtocolMessage):
         description=(
             "True when the server's speech detector may interrupt the agent and start a turn; false when only Speak does. "
             "The same for every tab"
+        ),
+    )
+    audio_output: str = Field(default="browser", description="Where the agent's voice comes out: browser, or host (this machine's speakers)")
+    host_output: str = Field(
+        default="speakers",
+        description=(
+            "What is near the microphone while the host plays: speakers (hands-free barge-in is off while it plays) or "
+            "headset (it stays on). No effect while the audio output is browser"
         ),
     )
 
@@ -529,6 +561,13 @@ class MicErrorMessage(BaseProtocolMessage):
     detail: str = Field(..., description="What the audio driver said, cut to a short line")
 
 
+class OutputErrorMessage(BaseProtocolMessage):
+    """The host audio output could not be opened, or stopped under a session. The audio output is the browser's again."""
+
+    type: Literal["output_error"] = "output_error"
+    detail: str = Field(..., description="What the audio driver said, cut to a short line")
+
+
 class ReplyErrorMessage(BaseProtocolMessage):
     """A reply could not be produced or spoken. The session carries on; nothing else about the failure is exposed."""
 
@@ -549,6 +588,7 @@ ServerMessage = Union[
     UserSpeechTranscriptMessage,
     ReplyErrorMessage,
     MicErrorMessage,
+    OutputErrorMessage,
     AudioSegmentMessage,
     AudioStopMessage,
     ErrorMessage,
@@ -609,6 +649,12 @@ def parse_client_message(raw: Union[str, bytes, Dict[str, Any]]) -> ClientMessag
         if msg_type in ("set_mic_source", "switch_mic_source", "setmicsource"):
             source = payload.get("source") or payload.get("mic_source") or "browser"
             return SetMicSourceMessage.model_validate({"source": source})
+
+        if msg_type in ("set_audio_output", "setaudiooutput"):
+            return SetAudioOutputMessage.model_validate({"output": payload.get("output") or payload.get("audio_output")})
+
+        if msg_type in ("set_host_output", "sethostoutput"):
+            return SetHostOutputMessage.model_validate({"output": payload.get("output") or payload.get("host_output")})
 
         if msg_type in ("voice_start", "voicestart"):
             return VoiceStartMessage.model_validate({"mode": payload.get("mode", "ptt")})

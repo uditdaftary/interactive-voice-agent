@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from voice_agent.audio.hub import MAX_ERROR_DETAIL_CHARS
 from voice_agent.orchestrator.state_machine import LISTENING_STATES, SessionState, SessionStateName
 from voice_agent.server.playback import PlaybackTracker
 from voice_agent.server.schemas import (
@@ -23,13 +24,15 @@ from voice_agent.server.schemas import (
     BargeInEventMessage,
     ErrorMessage,
     MicErrorMessage,
+    OutputErrorMessage,
     StateSyncMessage,
     VADEventMessage,
 )
 from voice_agent.server.tasks import TaskRegistry
-from voice_agent.settings import Settings
+from voice_agent.settings import AUDIO_OUTPUTS, HOST_OUTPUTS, Settings
 
 if TYPE_CHECKING:
+    from voice_agent.audio.host_output import HostAudioOutput
     from voice_agent.audio.hub import AudioHub
 
 logger = logging.getLogger(__name__)
@@ -102,6 +105,13 @@ class ConnectionManager:
         # The microphone consumer, once the app has built one; until then a source change is only a setting.
         self.hub: Optional["AudioHub"] = None
         self._mic_source: str = "browser"
+        # Where the agent's voice comes out, and what is near the speakers when it is the host's. The host output is
+        # attached by the app; until then (a bare manager) the browser is the only output there is.
+        self._audio_output: str = "browser"
+        self._host_output_kind: str = "speakers"
+        self._host: Optional["HostAudioOutput"] = None
+        self._output_switch = asyncio.Lock()
+        self._output_listeners: List[Callable[[], None]] = []
         self._cadence: float = 1.0
         self._sentence_idx: int = 0
         self._word_offset: int = 0
@@ -331,6 +341,80 @@ class ConnectionManager:
         effective = await hub.set_source(source) if hub is not None else source
         self.set_mic_source(effective)
         return effective
+
+    @property
+    def audio_output(self) -> str:
+        """Where the agent's voice comes out: `browser` or `host`."""
+        with self._lock:
+            return self._audio_output
+
+    @property
+    def host_output(self) -> str:
+        """What is near the microphone while the host plays: `speakers` or `headset`."""
+        with self._lock:
+            return self._host_output_kind
+
+    def set_host_output(self, kind: str) -> None:
+        if kind not in HOST_OUTPUTS:
+            raise ValueError(f"unknown host output {kind!r}; use one of {', '.join(HOST_OUTPUTS)}")
+        with self._lock:
+            self._host_output_kind = kind
+
+    def attach_host_output(self, output: "HostAudioOutput") -> None:
+        """Make `output` the speakers `audio_output` "host" plays through. It is opened by a switch to "host", not here."""
+        self._host = output
+
+    def add_output_listener(self, listener: Callable[[], None]) -> None:
+        """Call `listener()` after the audio output has changed (and the audio that was playing has been stopped)."""
+        self._output_listeners.append(listener)
+
+    async def switch_audio_output(self, mode: str) -> str:
+        """Play the agent's voice through `mode` ("browser" or "host") from now on, and return the output in effect
+        afterwards, which is the old one when the host's could not be opened (the clients are told with `output_error`).
+        What was playing stops as a pause stops it, and the listeners then see the new output. The one entry point for
+        a change, so the WebSocket, `/api/config` and a lost device behave alike. Event loop only."""
+        if mode not in AUDIO_OUTPUTS:
+            raise ValueError(f"unknown audio output {mode!r}; use one of {', '.join(AUDIO_OUTPUTS)}")
+        async with self._output_switch:
+            if mode == self._audio_output:
+                return mode
+            host = self._host
+            if mode == "host":
+                if host is None:
+                    self._report_output_failure("no host audio output is attached to this session")
+                    return self._audio_output
+                try:
+                    await host.open(self._host_lost)
+                except Exception as exc:  # noqa: BLE001  # PortAudio raises its own error types; logged and reported, never faked
+                    self._report_output_failure(f"{type(exc).__name__}: {exc}"[:MAX_ERROR_DETAIL_CHARS])
+                    return self._audio_output
+            self.stop_audio()
+            with self._lock:
+                self._audio_output = mode
+            if mode == "browser" and host is not None:
+                await host.close()
+            for listener in list(self._output_listeners):
+                try:
+                    listener()
+                except Exception:  # noqa: BLE001  # one broken listener must not keep the others from running; logged here
+                    logger.exception("output listener failed")
+            return mode
+
+    def _report_output_failure(self, detail: str) -> None:
+        logger.warning("Could not use the host audio output, staying on the browser output: %s", detail)
+        self.announce_output_error(detail)
+
+    def announce_output_error(self, detail: str) -> None:
+        """Tell every tab the host audio output could not be opened, or stopped."""
+        self.broadcast_json_sync(OutputErrorMessage(detail=detail))
+
+    def _host_lost(self, detail: str) -> None:
+        """The host output's stream stopped under a session (a device pulled out). The session pauses, the browser is the
+        output again, and the tabs are told why. Called on the event loop by the output."""
+        logger.warning("The host audio output was lost (%s): pausing, and back to the browser output", detail)
+        self.announce_output_error(f"the host audio output stopped: {detail}")
+        self.session.transition("PAUSED", "output_lost")
+        self.tasks.spawn(self.switch_audio_output("browser"), "output", replace=False)
 
     def announce_vad(self, *, speech_active: bool, dbfs: float, noise_floor_dbfs: float, threshold_dbfs: float) -> None:
         """Send every tab the detector's level, for the HUD meter. The caller limits how often."""
@@ -594,6 +678,8 @@ class ConnectionManager:
                 stt_status=statuses.stt_status,
                 web_speech_preview=statuses.web_speech_preview,
                 hands_free=self._hands_free,
+                audio_output=self._audio_output,
+                host_output=self._host_output_kind,
             )
 
     @staticmethod

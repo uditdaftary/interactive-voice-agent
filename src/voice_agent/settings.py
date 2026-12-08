@@ -22,6 +22,12 @@ from voice_agent.tts.backends import DEFAULT_TTS_FALLBACKS, TTS_BACKEND_NAMES
 PROVIDER_NAME_PATTERN = r"^[a-z0-9_-]{1,32}$"
 BuiltinBackend = Literal["auto", "cuda", "cpu"]
 BUILTIN_BACKENDS: tuple[BuiltinBackend, ...] = ("auto", "cuda", "cpu")
+# Where the agent's voice comes out, and what is near the machine's speakers when it comes out of them. The client
+# protocol, `/api/config` and the environment take their values from these.
+AudioOutput = Literal["browser", "host"]
+AUDIO_OUTPUTS: tuple[AudioOutput, ...] = ("browser", "host")
+HostOutput = Literal["speakers", "headset"]
+HOST_OUTPUTS: tuple[HostOutput, ...] = ("speakers", "headset")
 
 _FALSE_SPELLINGS = frozenset({"0", "false", "no"})
 # The quietest speech level the setting accepts: the detector clamps its threshold at -60 dBFS (RMS 0.001), so a lower
@@ -98,6 +104,14 @@ class Settings:
     vad_turn_end_ms: int = 1400
     vad_onset_frames: int = 2
     vad_speech_rms: float = 0.008
+
+    # Where the agent's voice comes out: `browser` (the page plays it) or `host` (this machine's speakers, through the
+    # server's own output stream). `host_output` says what is near the microphone while the host plays: `speakers`
+    # keeps the detector from taking the agent's own voice for the user (hands-free barge-in is off while it plays, and
+    # Speak still works); `headset` leaves it on. It has no effect while the output is `browser`. Both can be changed
+    # while the app runs, through `/api/config` or the WebSocket.
+    audio_output: AudioOutput = "browser"
+    host_output: HostOutput = "speakers"
 
 
 def _provider_name(raw: str | None, default: str) -> str:
@@ -232,4 +246,12 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source.get("VOICE_AGENT_VAD_ONSET_FRAMES"), defaults.vad_onset_frames, "VOICE_AGENT_VAD_ONSET_FRAMES"
         ),
         vad_speech_rms=_rms_level(source.get("VOICE_AGENT_VAD_SPEECH_RMS"), defaults.vad_speech_rms, "VOICE_AGENT_VAD_SPEECH_RMS"),
+        audio_output=cast(
+            AudioOutput,  # _one_of only returns a name from AUDIO_OUTPUTS
+            _one_of("VOICE_AGENT_AUDIO_OUTPUT", source.get("VOICE_AGENT_AUDIO_OUTPUT"), defaults.audio_output, AUDIO_OUTPUTS),
+        ),
+        host_output=cast(
+            HostOutput,  # _one_of only returns a name from HOST_OUTPUTS
+            _one_of("VOICE_AGENT_HOST_OUTPUT", source.get("VOICE_AGENT_HOST_OUTPUT"), defaults.host_output, HOST_OUTPUTS),
+        ),
     )
