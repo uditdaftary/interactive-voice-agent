@@ -432,3 +432,69 @@ class FakeDriver:
             raise self.fail
         self.streams.append(FakeInputStream(**kwargs))
         return self.streams[-1]
+
+
+class FakeOutputStream:
+    """A PortAudio output stream that is not one. `pull(frames)` is the driver's thread asking for one block: it calls the
+    stream's callback with a block to fill and returns what the speakers would play, so a test sets the pace and a clock
+    is never involved. `lose()` is the device going away under a running stream."""
+
+    def __init__(self, latency: float = 0.0, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.callback = kwargs["callback"]
+        self.finished_callback = kwargs.get("finished_callback")
+        self.latency = latency
+        self.started = self.stopped = self.closed = False
+        self.heard: list[np.ndarray] = []
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def close(self) -> None:
+        self.closed = True
+
+    def pull(self, frames: int) -> np.ndarray:
+        block = np.full((frames, 1), -1, dtype=np.int16)  # -1 shows a sample the callback did not write
+        self.callback(block, frames, None, None)
+        samples = block[:, 0].copy()
+        self.heard.append(samples)
+        return samples
+
+    def lose(self) -> None:
+        if self.finished_callback is not None:
+            self.finished_callback()
+
+    def heard_all(self) -> np.ndarray:
+        return np.concatenate(self.heard) if self.heard else np.empty(0, dtype=np.int16)
+
+
+class FakeOutputDriver:
+    """The stream factory the host output is given instead of `sounddevice.OutputStream`. `fail` is raised when opening;
+    `start_fails` is raised by the stream's `start`; `latency` is what each stream reports."""
+
+    def __init__(self, fail: Exception | None = None, *, latency: float = 0.0, start_fails: Exception | None = None) -> None:
+        self.fail = fail
+        self.latency = latency
+        self.start_fails = start_fails
+        self.streams: list[FakeOutputStream] = []
+
+    def __call__(self, **kwargs: Any) -> FakeOutputStream:
+        if self.fail is not None:
+            raise self.fail
+        stream = FakeOutputStream(self.latency, **kwargs)
+        if self.start_fails is not None:
+            error = self.start_fails
+
+            def refuse() -> None:
+                raise error
+
+            stream.start = refuse  # type: ignore[method-assign]  # a stream whose device opens and then will not start
+        self.streams.append(stream)
+        return stream
+
+    @property
+    def stream(self) -> FakeOutputStream:
+        return self.streams[-1]

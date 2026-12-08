@@ -166,6 +166,19 @@ def no_real_microphone(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hybrid, "_sounddevice_input_stream", refuse)
 
 
+@pytest.fixture(autouse=True)
+def no_real_speakers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test never opens the machine's speakers either: a host output built without a fake stream would play through the
+    real device on a machine that has one, and fail on one that has not (CI). A test that needs a host output passes
+    `host_output_stream_factory`."""
+    from voice_agent.audio import host_output
+
+    def refuse(**kwargs: Any) -> Any:
+        pytest.fail("a test tried to open the real speakers; pass host_output_stream_factory with a fake")
+
+    monkeypatch.setattr(host_output, "_sounddevice_output_stream", refuse)
+
+
 @pytest.fixture
 def fake_whisper(monkeypatch: pytest.MonkeyPatch) -> FakeWhisper:
     """Patch `faster_whisper.WhisperModel` with a fake: set `.text` for the transcript, `.fail_loads` for load failures."""
